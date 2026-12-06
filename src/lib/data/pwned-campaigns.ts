@@ -3,7 +3,18 @@
 // Ported from the pwned-deps curated feed (mkbhardwas12/pwned-deps,
 // Apache-2.0, src/pwned_deps/extras_data/extras.json, feed version 1,
 // updated_at 2026-05-04, read December 6, 2026) with attribution per
-// campaign. Every (name, version) pair below comes from that feed or
+// campaign. Source URL:
+// https://github.com/mkbhardwas12/pwned-deps/blob/main/src/pwned_deps/extras_data/extras.json
+// Refresh (Phase 23, December 6, 2026): the live feed was re-read in
+// full and is UNCHANGED since the Phase 22 port: still feed version
+// 1, still updated_at 2026-05-04, still 15 campaigns, 71 packages,
+// 109 (name, version) pairs, no new campaigns, no changed versions,
+// no removed entries, and still no compromised_maintainers blocks
+// anywhere in the feed. No data below changed in this refresh; the
+// Shai-Hulud expansion and the Palo Alto conflict notes are kept
+// because the upstream feed itself does not resolve them (it still
+// pins only two Shai-Hulud packages and carries no maintainer
+// entries). Every (name, version) pair below comes from that feed or
 // from a named source cited on the entry itself. Nothing here was
 // authored from memory: where the feed says a version list is
 // incomplete, this file says so too instead of filling it in.

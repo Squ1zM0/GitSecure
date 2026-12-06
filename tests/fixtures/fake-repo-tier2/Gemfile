@@ -1,5 +1,9 @@
 source "https://rubygems.org"
 
-gem "rails", "~> 7.1.0"
+# No rails here on purpose: the committed Gemfile.lock is the clean
+# version (sinatra and puma only), and the drift check flags any
+# manifest dep missing from its lockfile. The full rails version
+# lives in the generated fixture (scripts/fixture-gen.ts) for the
+# OSV tests. Keep this manifest and the lockfile in sync.
 gem "sinatra", "4.2.0"
 gem "puma"

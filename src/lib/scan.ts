@@ -89,7 +89,8 @@ import { scanTextForCodeRisks, scanRepoWebConfig } from "./code-risks";
 import { scanTextForCiRisks } from "./ci-risks";
 import { scanTextForIacRisks, scanTextForK8sRisks } from "./iac-risks";
 import { scanSupplyRisks, lockfileHasInstallScript } from "./supply-risks";
-import { scanPhantomPwned } from "./phantom-pwned";
+import { scanPhantomPwned, PHANTOM_MIN_AGE_DAYS } from "./phantom-pwned";
+import { scanOmniAudit } from "./omni-audit";
 import { scanRepoHygiene } from "./hygiene";
 import { scanTextForWorkflowRisks } from "./workflow-risks";
 import { fingerprintFrameworks, parseCargoLock, parseCargoToml, parseComposerJson, parseComposerLock, parseCsproj, parseGemfile, parseGemfileLock, parseGoMod, parseGradle, parsePackagesConfig, parsePackageJson, parsePackageLock, parsePoetryLock, parsePomXml, parsePubspecLock, parsePubspecYaml, parsePyprojectToml, parseRequirements, parseYamlLock, viteFindings } from "./frameworks";
@@ -1372,7 +1373,7 @@ export async function scanHead(
   // and an info issue says the check was unavailable, mirroring
   // osv-unavailable in assembleReport. A name cap or partial lookup
   // failures get the same honest treatment, never silent guesses.
-  const phantomPwned = await scanPhantomPwned(files, dedupedDeps, { deadlineMs: options.deadlineMs ?? null });
+  const phantomPwned = await scanPhantomPwned(files, dedupedDeps, { deadlineMs: options.deadlineMs ?? null, minAgeDays: PHANTOM_MIN_AGE_DAYS });
   const phantomPwnedNotes: PostureIssue[] = [];
   if (phantomPwned.phantomUnavailable) {
     phantomPwnedNotes.push({
@@ -1400,6 +1401,45 @@ export async function scanHead(
         title: `Phantom check could not look up ${phantomPwned.phantomLookupErrors} ${phantomPwned.phantomLookupErrors === 1 ? "name" : "names"}`,
         severity: "info",
         detail: `${phantomPwned.phantomLookupErrors} ${phantomPwned.phantomLookupErrors === 1 ? "dependency name" : "dependency names"} could not be looked up on the registries, so they were treated as clean rather than flagged. The rest were checked normally.`,
+        fix: "Re-run the scan later to check the names that failed.",
+        category: "supply",
+      });
+    }
+  }
+
+  // Phase 23: omni-audit dependency-confusion half: live registry
+  // confirmation for deps fetched outside the public registry, plus
+  // the .npmrc / pip.conf audit. Same fail-open bounds as the
+  // phantom phase; the notes mirror phantom-unavailable /
+  // phantom-capped / phantom-partial.
+  const omniAudit = await scanOmniAudit(files, dedupedDeps, { deadlineMs: options.deadlineMs ?? null });
+  const omniAuditNotes: PostureIssue[] = [];
+  if (omniAudit.confusionUnavailable) {
+    omniAuditNotes.push({
+      id: "confusion-unavailable",
+      title: "Dependency confusion check unavailable",
+      severity: "info",
+      detail: "The package registries (registry.npmjs.org, pypi.org) could not be reached, so dependencies fetched outside the registry could not be checked for a public name collision in this scan.",
+      fix: "Re-run the scan later.",
+      category: "supply",
+    });
+  } else {
+    if (omniAudit.confusionCapped) {
+      omniAuditNotes.push({
+        id: "confusion-capped",
+        title: `Confusion check covered ${omniAudit.confusionChecked} of ${omniAudit.confusionTotal} dependency names`,
+        severity: "info",
+        detail: `Only the first ${omniAudit.confusionChecked} of ${omniAudit.confusionTotal} dependency names were checked against the registries in this scan, so names past that bound were not checked for a public collision.`,
+        fix: "No action needed unless a specific unchecked name is a concern.",
+        category: "supply",
+      });
+    }
+    if (omniAudit.confusionLookupErrors > 0) {
+      omniAuditNotes.push({
+        id: "confusion-partial",
+        title: `Confusion check could not look up ${omniAudit.confusionLookupErrors} ${omniAudit.confusionLookupErrors === 1 ? "name" : "names"}`,
+        severity: "info",
+        detail: `${omniAudit.confusionLookupErrors} ${omniAudit.confusionLookupErrors === 1 ? "dependency name" : "dependency names"} could not be looked up on the registries, so they were treated as clean rather than flagged. The rest were checked normally.`,
         fix: "Re-run the scan later to check the names that failed.",
         category: "supply",
       });
@@ -1443,8 +1483,10 @@ export async function scanHead(
     // HEAD is the root commit or the parent has no lockfile, in
     // which case every install-script package in HEAD is new.
     // Phase 22b appends the phantom and pwned findings (computed
-    // above) plus their honest-coverage info notes.
-    posture: [...buildPosture(files), ...headCodeRisks, ...headCiRisks, ...headWorkflowRisks, ...scanSupplyRisks(files, dedupedDeps, prevLockContent), ...phantomPwned.issues, ...phantomPwnedNotes],
+    // above) plus their honest-coverage info notes. Phase 23
+    // appends the omni-audit live-confusion and registry-config
+    // findings plus their coverage notes.
+    posture: [...buildPosture(files), ...headCodeRisks, ...headCiRisks, ...headWorkflowRisks, ...scanSupplyRisks(files, dedupedDeps, prevLockContent), ...phantomPwned.issues, ...phantomPwnedNotes, ...omniAudit.issues, ...omniAuditNotes],
     unpinnedCount,
     // Phase 15 (worker D): optimistic "git" - the git history path
     // is bounded while it runs, and the chunked driver flips the

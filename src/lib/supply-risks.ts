@@ -8,6 +8,7 @@
 // real confusion attack (see the comment on that check).
 
 import type { Dependency, PostureIssue } from "./types";
+import { parseCargoLock, parseComposerLock, parseGemfileLock, parsePoetryLock } from "./frameworks";
 
 // ---------------------------------------------------------------------------
 // Popular packages
@@ -497,16 +498,348 @@ function parsePackageLockEntries(content: string): LockEntry[] | null {
   }
 }
 
-/** Locked versions from a package-lock.json, or null when it is not
- *  parseable JSON. */
-function parsePackageLockVersions(content: string): Map<string, string> | null {
+/** Locked versions from a package-lock.json, one list per name (a
+ *  name is normally locked once, but the list shape keeps this
+ *  uniform with the yarn parser, where one name can resolve to
+ *  several versions). Null when it is not parseable JSON. */
+function parsePackageLockVersions(content: string): Map<string, string[]> | null {
   const entries = parsePackageLockEntries(content);
   if (entries === null) return null;
-  const out = new Map<string, string>();
+  const out = new Map<string, string[]>();
   for (const e of entries) {
-    if (e.version) out.set(e.name, e.version);
+    if (!e.version) continue;
+    const list = out.get(e.name) ?? [];
+    if (!list.includes(e.version)) list.push(e.version);
+    out.set(e.name, list);
   }
   return out;
+}
+
+/** Build a name to locked versions map from a frameworks.ts lockfile
+ *  parser. Names are normalised first when the ecosystem spells a
+ *  name differently in the manifest and the lockfile. */
+function lockMapFromDeps(deps: Dependency[], normalize?: (name: string) => string): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const d of deps) {
+    if (!d.version) continue;
+    const name = normalize ? normalize(d.name) : d.name;
+    const list = out.get(name) ?? [];
+    if (!list.includes(d.version)) list.push(d.version);
+    out.set(name, list);
+  }
+  return out;
+}
+
+/** PEP 503 normalisation: lowercase, runs of -, _, . collapse to one
+ *  dash. Poetry writes lockfile names this way; a manifest may
+ *  write Django or typing_extensions for the same package. */
+function normalizePyName(name: string): string {
+  return name.toLowerCase().replace(/[-_.]+/g, "-");
+}
+
+/** Cargo treats - and _ as the same character in a crate name, so
+ *  the manifest and the lockfile can spell one crate two ways. */
+function normalizeCargoName(name: string): string {
+  return name.replace(/_/g, "-");
+}
+
+// ---------------------------------------------------------------------------
+// Range adapters (lockfile drift, non-npm ecosystems)
+// ---------------------------------------------------------------------------
+//
+// satisfiesRange above speaks npm semver. The other ecosystems use
+// the same operators with small differences, so each gets a thin
+// adapter that rewrites the one shape that differs and delegates
+// the rest. Anything the adapter cannot express falls through to
+// satisfiesRange, which returns null (no finding) for multi
+// constraint specs, unions, and other shapes it cannot judge.
+
+/** Cargo: a bare version is a caret requirement, not a pin. "1.2"
+ *  means ^1.2 (anything below 2.0.0), where the npm bare form
+ *  would pin 1.2.x. Prefix it so the shared checker judges it as
+ *  a caret range. Every other Cargo shape (^, ~, =, >=, *, 1.*)
+ *  already means what npm means. */
+function satisfiesCargoRange(spec: string, locked: string): boolean | null {
+  const s = spec.trim();
+  if (/^\d/.test(s)) return satisfiesRange(`^${s}`, locked);
+  return satisfiesRange(s, locked);
+}
+
+/** Ruby pessimistic operator: ~> bumps the second to last
+ *  specified segment, so ~> 7.1.0 allows below 7.2.0, ~> 7.1
+ *  allows below 8.0.0, and ~> 7 allows below 8.0.0. npm ~ matches
+ *  only the three part form, so the two part form is rewritten to
+ *  a caret (or to ~0 when the major is 0, where a caret would cap
+ *  at the next minor instead of the next major). */
+function satisfiesRubyRange(spec: string, locked: string): boolean | null {
+  const s = spec.trim();
+  const m = /^~>\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?\s*$/.exec(s);
+  if (m) {
+    const major = Number(m[1]);
+    if (m[3] !== undefined) return satisfiesRange(`~${m[1]}.${m[2]}.${m[3]}`, locked);
+    if (m[2] !== undefined) return satisfiesRange(major > 0 ? `^${m[1]}.${m[2]}` : `~${m[1]}`, locked);
+    return satisfiesRange(`~${m[1]}`, locked);
+  }
+  return satisfiesRange(s, locked);
+}
+
+/** Composer: ~ differs from npm ~ on two part specs. ~1.2 means
+ *  below 2.0.0 (like a caret), while ~1.2.3 means below 1.3.0
+ *  (like npm ~). The two part form is rewritten, with the same 0.x
+ *  guard as the Ruby adapter. */
+function satisfiesComposerRange(spec: string, locked: string): boolean | null {
+  const s = spec.trim();
+  const m = /^~\s*(\d+)\.(\d+)\s*$/.exec(s);
+  if (m) {
+    const major = Number(m[1]);
+    return satisfiesRange(major > 0 ? `^${m[1]}.${m[2]}` : `~${m[1]}`, locked);
+  }
+  return satisfiesRange(s, locked);
+}
+
+/** Poetry: ^ and ~ already mean what npm means, and == is the
+ *  exact pin, which npm spells with a single =. */
+function satisfiesPoetryRange(spec: string, locked: string): boolean | null {
+  const s = spec.trim();
+  if (s.startsWith("==")) return satisfiesRange(`=${s.slice(2).trim()}`, locked);
+  return satisfiesRange(s, locked);
+}
+
+// ---------------------------------------------------------------------------
+// Drift manifest parsers (name, declared spec, line)
+// ---------------------------------------------------------------------------
+
+interface DriftDep {
+  name: string;
+  /** Declared range, or null when the manifest states no version
+   *  (a path or git dep, a Poetry inline table without version).
+   *  A null spec still gets the missing from lockfile check; only
+   *  the range check is skipped. */
+  spec: string | null;
+  line?: number;
+}
+
+/** Cargo.toml dependency sections: [dependencies] plus
+ *  [dev-dependencies], [build-dependencies],
+ *  [workspace.dependencies], and target specific
+ *  [target.'cfg(...)'.dependencies], all the same `name = "spec"`
+ *  or `name = { version = "spec", ... }` form. A dep with no
+ *  version key (path, git, workspace inherited) yields a null
+ *  spec. Line based, mirroring parseCargoToml in frameworks.ts. */
+function parseCargoTomlDeps(content: string): DriftDep[] {
+  const out: DriftDep[] = [];
+  const lines = content.split("\n");
+  let section = "";
+  lines.forEach((line, idx) => {
+    const header = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/.exec(line);
+    if (header) {
+      section = header[1].trim();
+      return;
+    }
+    if (!section.endsWith("dependencies")) return;
+    const m = /^\s*([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]+)"|\{([^}]*)\})/.exec(line);
+    if (!m) return;
+    let spec: string | null = null;
+    if (m[2] !== undefined) spec = m[2];
+    else if (m[3] !== undefined) spec = /version\s*=\s*"([^"]+)"/.exec(m[3])?.[1] ?? null;
+    out.push({ name: m[1], spec, line: idx + 1 });
+  });
+  return out;
+}
+
+/** Gemfile: `gem 'rails', '~> 7.1.0'`, with the version optional.
+ *  A second quoted argument that is not a version (an options
+ *  hash such as git:) leaves the spec null. */
+function parseGemfileDeps(content: string): DriftDep[] {
+  const out: DriftDep[] = [];
+  content.split("\n").forEach((line, idx) => {
+    const m = /^\s*gem\s+['"]([^'"]+)['"]\s*(?:,\s*['"]([^'"]+)['"])?/.exec(line);
+    if (!m) return;
+    out.push({ name: m[1], spec: m[2] ?? null, line: idx + 1 });
+  });
+  return out;
+}
+
+/** composer.json require and require-dev. Platform packages (php,
+ *  extensions, libs) are recorded in the lockfile's platform
+ *  section, never in packages, so they can never drift and are
+ *  skipped here; a real package is always vendor/name. */
+function parseComposerJsonDeps(content: string): DriftDep[] {
+  try {
+    const json = JSON.parse(content) as { require?: Record<string, unknown>; "require-dev"?: Record<string, unknown> };
+    const out: DriftDep[] = [];
+    for (const section of ["require", "require-dev"] as const) {
+      const deps = json[section];
+      if (!deps || typeof deps !== "object") continue;
+      for (const [name, spec] of Object.entries(deps)) {
+        if (
+          !name.includes("/") &&
+          (name === "php" || name.startsWith("php-") || name.startsWith("ext-") || name.startsWith("lib-") || name.startsWith("composer-"))
+        ) {
+          continue;
+        }
+        if (typeof spec !== "string") continue;
+        out.push({ name, spec, line: lineOf(content, `"${name}":`) });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** pyproject.toml Poetry tables: [tool.poetry.dependencies] and
+ *  [tool.poetry.group.*.dependencies], `name = "^5.0"` or
+ *  `name = { version = "5.3.0" }`. The `python` entry is the
+ *  interpreter, not a package. PEP 621 [project] dependencies are
+ *  not read: a Poetry project mirrors them into these tables, and
+ *  a project with only [project] dependencies has no Poetry
+ *  resolver output to drift against. */
+function parsePoetryDeps(content: string): DriftDep[] {
+  const out: DriftDep[] = [];
+  const lines = content.split("\n");
+  let section = "";
+  lines.forEach((line, idx) => {
+    const header = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/.exec(line);
+    if (header) {
+      section = header[1].trim();
+      return;
+    }
+    if (!/^tool\.poetry\.(group\..+\.)?dependencies$/.test(section)) return;
+    const m = /^\s*([A-Za-z0-9_.-]+)\s*=\s*(?:"([^"]+)"|\{([^}]*)\})/.exec(line);
+    if (!m) return;
+    if (m[1].toLowerCase() === "python") return;
+    let spec: string | null = null;
+    if (m[2] !== undefined) spec = m[2];
+    else if (m[3] !== undefined) spec = /version\s*=\s*"([^"]+)"/.exec(m[3])?.[1] ?? null;
+    out.push({ name: m[1], spec, line: idx + 1 });
+  });
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Drift lockfile parsers (name to locked versions, null when the
+// file is not that lockfile format at all, so callers fail open)
+// ---------------------------------------------------------------------------
+
+/** pnpm-lock.yaml: package keys under packages: and snapshots:
+ *  embed the locked version (lodash@4.17.21:, /@types/node@20.0.0:,
+ *  lodash@4.17.21(react@19.0.0): for peer suffixed entries).
+ *  Importer dep keys are bare names with no @version, so they
+ *  never match. A key with no lockfileVersion marker is not a
+ *  pnpm lockfile. Non registry version tokens (file:, link:,
+ *  git+) are kept as written: the name counts as present, and the
+ *  range check fails open on them. */
+function parsePnpmLockVersions(content: string): Map<string, string[]> | null {
+  if (!/^lockfileVersion:/m.test(content)) return null;
+  const out = new Map<string, string[]>();
+  for (const line of content.split("\n")) {
+    const trimmed = line.trim();
+    const keyMatch = /^(?:'([^']+)'|"([^"]+)"|(\S+)):\s*$/.exec(trimmed);
+    if (!keyMatch) continue;
+    const key = (keyMatch[1] ?? keyMatch[2] ?? keyMatch[3] ?? "").replace(/^\//, "");
+    if (!key.includes("@")) continue;
+    // Peer suffixes (name@1.2.3(peer@2.0.0)) are not part of the
+    // name or the version: strip them before splitting, or the @
+    // inside the suffix would be read as the version separator.
+    const paren = key.indexOf("(");
+    const bareKey = paren !== -1 ? key.slice(0, paren) : key;
+    // Aliased entries (foo@npm:bar@1.0.0): the manifest dep is the
+    // alias, the locked version is the aliased package's version.
+    let name: string;
+    let version: string;
+    const npmIdx = bareKey.indexOf("@npm:");
+    if (npmIdx !== -1) {
+      name = bareKey.slice(0, npmIdx);
+      version = bareKey.slice(bareKey.lastIndexOf("@") + 1);
+    } else {
+      const at = bareKey.lastIndexOf("@");
+      name = bareKey.slice(0, at);
+      version = bareKey.slice(at + 1);
+    }
+    version = version.replace(/['"]+$/, "");
+    if (!name || !version) continue;
+    const list = out.get(name) ?? [];
+    if (!list.includes(version)) list.push(version);
+    out.set(name, list);
+  }
+  return out;
+}
+
+/** yarn.lock, v1 and Berry: entry headers are ranges, not locked
+ *  versions ("lodash@^4.17.21":), but the `version` line inside
+ *  each entry is the locked version, so the format does yield one.
+ *  One name can resolve to several versions under different
+ *  ranges; all of them are kept, and the drift check passes when
+ *  any of them satisfies the declared range. An entry with no
+ *  version line records its range token instead, so a malformed
+ *  entry fails open (present, unjudgeable) rather than reporting
+ *  the dep missing. Null when no entry header is found at all. */
+function parseYarnLockVersions(content: string): Map<string, string[]> | null {
+  const out = new Map<string, string[]>();
+  // Record one locked value per name, preferring a real version
+  // over a bare range token when the same name resolves twice.
+  const put = (name: string, value: string) => {
+    if (!value) return;
+    const list = out.get(name) ?? [];
+    if (list.includes(value)) return;
+    if (parseVersion(value) !== null) {
+      const real = list.filter((v) => parseVersion(v) !== null);
+      real.push(value);
+      out.set(name, real);
+    } else if (!list.some((v) => parseVersion(v) !== null)) {
+      list.push(value);
+      out.set(name, list);
+    }
+  };
+  let currentName: string | null = null;
+  let currentRange: string | null = null;
+  let sawEntry = false;
+  for (const line of content.split("\n")) {
+    if (/^\S/.test(line)) {
+      // A new top level line closes the previous entry.
+      if (currentName !== null) {
+        put(currentName, currentRange ?? "");
+        currentName = null;
+        currentRange = null;
+      }
+      const header = /^(.+?):\s*$/.exec(line);
+      if (!header) continue;
+      // Header keys are comma separated and may be quoted:
+      // "lodash@^4.17.21", "lodash@~4.17.0":
+      const keys = header[1]
+        .split(",")
+        .map((k) => k.trim().replace(/^["']|["']$/g, ""));
+      const key = keys.find((k) => k.includes("@"));
+      if (!key) continue;
+      const npmIdx = key.indexOf("@npm:");
+      let name: string;
+      let range: string;
+      if (npmIdx !== -1) {
+        name = key.slice(0, npmIdx);
+        range = key.slice(key.lastIndexOf("@") + 1);
+      } else {
+        const at = key.lastIndexOf("@");
+        name = key.slice(0, at);
+        range = key.slice(at + 1);
+      }
+      if (!name) continue;
+      sawEntry = true;
+      currentName = name;
+      currentRange = range;
+    } else {
+      if (currentName === null) continue;
+      // v1 writes version "4.17.21", Berry writes version: 4.17.21.
+      const vm = /^\s+version\s*:?\s*"?([^"\s]+)"?\s*$/.exec(line);
+      if (vm) {
+        put(currentName, vm[1]);
+        currentName = null;
+        currentRange = null;
+      }
+    }
+  }
+  if (currentName !== null) put(currentName, currentRange ?? "");
+  return sawEntry ? out : null;
 }
 
 /** Entries in a package-lock.json that were fetched over http(s)
@@ -719,43 +1052,126 @@ export function scanSupplyRisks(files: Map<string, string>, deps: Dependency[], 
 
   // --- Lockfile drift: manifest deps missing from the lockfile, or
   // whose declared range the locked version does not satisfy.
-  // package-lock.json only: yarn v1 keys are ranges, not locked
-  // versions, and pnpm keys embed the spec, so neither yields a
-  // reliable locked version without a format specific parser.
-  const manifests = [...files.entries()].filter(([p]) => baseOf(p) === "package.json");
-  for (const [manifestPath, manifestContent] of manifests) {
-    const dir = dirOf(manifestPath);
-    const lockPath = dir ? `${dir}/package-lock.json` : "package-lock.json";
-    const lockContent = files.get(lockPath);
-    if (lockContent === undefined) continue;
-    const locked = parsePackageLockVersions(lockContent);
-    if (locked === null) continue;
-    for (const dep of parsePackageJsonDeps(manifestContent)) {
-      const lockedVersion = locked.get(dep.name);
-      if (lockedVersion === undefined) {
-        push({
-          id: `supply-drift-missing-${sanitise(manifestPath)}-${sanitise(dep.name)}`,
-          title: `Dependency ${dep.name} is missing from the lockfile`,
-          severity: "medium",
-          detail: `${dep.name} is declared in ${manifestPath} but has no locked version in ${lockPath}, so installs are not reproducible for it.`,
-          fix: `Regenerate the lockfile so ${dep.name} is locked, or remove the dependency if it is unused.`,
-          category: "supply",
-          file: manifestPath,
-          ...(dep.line !== undefined ? { line: dep.line } : {}),
-        });
-        continue;
-      }
-      if (satisfiesRange(dep.spec, lockedVersion) === false) {
-        push({
-          id: `supply-drift-mismatch-${sanitise(manifestPath)}-${sanitise(dep.name)}`,
-          title: `Locked version of ${dep.name} does not match its declared range`,
-          severity: "medium",
-          detail: `${dep.name} is declared as ${dep.spec} in ${manifestPath} but locked at ${lockedVersion} in ${lockPath}, which does not satisfy the range.`,
-          fix: `Regenerate the lockfile so the locked version of ${dep.name} matches its declared range.`,
-          category: "supply",
-          file: manifestPath,
-          ...(dep.line !== undefined ? { line: dep.line } : {}),
-        });
+  // One pair per (manifest, lockfile) in the same directory: the
+  // lockfile next to the manifest is the one that locks it, so a
+  // pnpm workspace lockfile at the repo root does not drift-check
+  // a nested package.json, and a lockfile with no manifest next
+  // to it is not checked at all. Each pair reuses satisfiesRange
+  // directly or through a thin adapter for the ecosystem's version
+  // semantics (see the adapters above). A lockfile that is not
+  // parseable in its own format returns null from its parser and
+  // the pair is skipped: an unreadable lockfile is never reported
+  // as drift. A dep with no declared version still gets the
+  // missing check, only the range check is skipped.
+  interface DriftPair {
+    manifest: string;
+    lock: string;
+    parseManifest: (content: string) => DriftDep[];
+    parseLock: (content: string) => Map<string, string[]> | null;
+    range: (spec: string, locked: string) => boolean | null;
+    /** Name normalisation applied on both sides before lookup, for
+     *  ecosystems where the manifest and the lockfile spell the
+     *  same name differently. Finding copy still uses the name as
+     *  written in the manifest. */
+    normalize?: (name: string) => string;
+    /** False only for package-lock.json: the original finding ids
+     *  carry no lockfile component, and that shape is kept
+     *  byte-identical. Other pairs add the lockfile name so the
+     *  same dep missing from two lockfiles does not collapse into
+     *  one id. */
+    includeLockInId: boolean;
+  }
+  const packageJsonDeps = (content: string): DriftDep[] =>
+    parsePackageJsonDeps(content).map((d) => ({ name: d.name, spec: d.spec, line: d.line }));
+  const DRIFT_PAIRS: DriftPair[] = [
+    { manifest: "package.json", lock: "package-lock.json", parseManifest: packageJsonDeps, parseLock: parsePackageLockVersions, range: satisfiesRange, includeLockInId: false },
+    { manifest: "package.json", lock: "pnpm-lock.yaml", parseManifest: packageJsonDeps, parseLock: parsePnpmLockVersions, range: satisfiesRange, includeLockInId: true },
+    { manifest: "package.json", lock: "yarn.lock", parseManifest: packageJsonDeps, parseLock: parseYarnLockVersions, range: satisfiesRange, includeLockInId: true },
+    {
+      manifest: "Cargo.toml",
+      lock: "Cargo.lock",
+      parseManifest: parseCargoTomlDeps,
+      parseLock: (c) => (/^\[\[package\]\]/m.test(c) ? lockMapFromDeps(parseCargoLock(c, ""), normalizeCargoName) : null),
+      range: satisfiesCargoRange,
+      normalize: normalizeCargoName,
+      includeLockInId: true,
+    },
+    {
+      manifest: "Gemfile",
+      lock: "Gemfile.lock",
+      parseManifest: parseGemfileDeps,
+      parseLock: (c) => (/^\s*specs:\s*$/m.test(c) ? lockMapFromDeps(parseGemfileLock(c, "")) : null),
+      range: satisfiesRubyRange,
+      includeLockInId: true,
+    },
+    {
+      manifest: "composer.json",
+      lock: "composer.lock",
+      parseManifest: parseComposerJsonDeps,
+      parseLock: (c) => {
+        try {
+          JSON.parse(c);
+        } catch {
+          return null;
+        }
+        return lockMapFromDeps(parseComposerLock(c, ""));
+      },
+      range: satisfiesComposerRange,
+      includeLockInId: true,
+    },
+    {
+      manifest: "pyproject.toml",
+      lock: "poetry.lock",
+      parseManifest: parsePoetryDeps,
+      parseLock: (c) => (/^\[\[package\]\]/m.test(c) ? lockMapFromDeps(parsePoetryLock(c, ""), normalizePyName) : null),
+      range: satisfiesPoetryRange,
+      normalize: normalizePyName,
+      includeLockInId: true,
+    },
+  ];
+  for (const pair of DRIFT_PAIRS) {
+    const manifests = [...files.entries()].filter(([p]) => baseOf(p) === pair.manifest);
+    for (const [manifestPath, manifestContent] of manifests) {
+      const dir = dirOf(manifestPath);
+      const lockPath = dir ? `${dir}/${pair.lock}` : pair.lock;
+      const lockContent = files.get(lockPath);
+      if (lockContent === undefined) continue;
+      const locked = pair.parseLock(lockContent);
+      if (locked === null) continue;
+      for (const dep of pair.parseManifest(manifestContent)) {
+        const key = pair.normalize ? pair.normalize(dep.name) : dep.name;
+        const lockedVersions = locked.get(key);
+        const lockTag = pair.includeLockInId ? `-${sanitise(pair.lock)}` : "";
+        if (lockedVersions === undefined) {
+          push({
+            id: `supply-drift-missing-${sanitise(manifestPath)}${lockTag}-${sanitise(dep.name)}`,
+            title: `Dependency ${dep.name} is missing from the lockfile`,
+            severity: "medium",
+            detail: `${dep.name} is declared in ${manifestPath} but has no locked version in ${lockPath}, so installs are not reproducible for it.`,
+            fix: `Regenerate the lockfile so ${dep.name} is locked, or remove the dependency if it is unused.`,
+            category: "supply",
+            file: manifestPath,
+            ...(dep.line !== undefined ? { line: dep.line } : {}),
+          });
+          continue;
+        }
+        if (dep.spec === null) continue;
+        // With several locked versions (yarn can resolve one name
+        // twice), the dep is clean when any of them satisfies the
+        // range, and a mismatch only when every one provably does
+        // not. One unjudgeable version fails the whole check open.
+        if (lockedVersions.every((v) => pair.range(dep.spec as string, v) === false)) {
+          push({
+            id: `supply-drift-mismatch-${sanitise(manifestPath)}${lockTag}-${sanitise(dep.name)}`,
+            title: `Locked version of ${dep.name} does not match its declared range`,
+            severity: "medium",
+            detail: `${dep.name} is declared as ${dep.spec} in ${manifestPath} but locked at ${lockedVersions.join(", ")} in ${lockPath}, which does not satisfy the range.`,
+            fix: `Regenerate the lockfile so the locked version of ${dep.name} matches its declared range.`,
+            category: "supply",
+            file: manifestPath,
+            ...(dep.line !== undefined ? { line: dep.line } : {}),
+          });
+        }
       }
     }
   }
