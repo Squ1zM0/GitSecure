@@ -107,13 +107,18 @@ check("nav: secrets list filters by type, severity, and file name", /Filter by s
 check("nav: vulnerabilities group by advisory/package with severity filter", /Group vulnerabilities by/.test(listsSrc) && /Advisory/.test(listsSrc));
 check("nav: posture groups + filters exist", /Group posture issues by/.test(listsSrc));
 check("nav: dependencies filter by ecosystem and name", /Filter by ecosystem/.test(listsSrc) && /Filter by dependency name/.test(listsSrc));
-check("nav: file map view exists (SVG spider, top files by count)", /FileMap/.test(listsSrc) && /MAP_NODES/.test(listsSrc) && /<svg/.test(listsSrc));
+check("nav: 3-D map view exists (Map3D, default view in SecretsList)", /import \{ Map3D \}/.test(listsSrc) && /<Map3D findings=\{filtered\}/.test(listsSrc));
 check("nav: map aggregates by file (one node per file, no node per finding)", /byFile/.test(listsSrc) && !/findings\.map\(\(s, i\) => \(\s*<g/.test(listsSrc));
 check("nav: every secret row links to the exact GitHub file + line", /githubBlobUrl\(owner, repo, branch, s\.file, s\.line, s\.commit\)/.test(listsSrc) && /View on GitHub/.test(listsSrc));
 check("nav: every finding has an in-page anchor + copy-link button", /findingAnchorId\("secret", entry\.idx\)/.test(listsSrc) && /CopyLinkButton/.test(listsSrc) && /findingAnchorId\("vuln", entry\.idx\)/.test(listsSrc));
 check("nav: link helper builds blob URLs with file + line", /blob\//.test(linksSrc) && /#L\$\{line\}/.test(linksSrc));
 check("nav: link helper uses the commit for history findings", /commit !== "HEAD"/.test(linksSrc));
-check("nav: map tooltips carry only file + count, never a fragment", /\$\{f\.file\} - \$\{f\.count\} finding/.test(listsSrc));
+// REMOVED Dec 5, 2026: the 2-D FileMap tooltip check (the
+// `${f.file} - ${f.count} finding` title lived in FileMap, removed
+// with the 2-D map). The 3-D map's file detail shows only the file
+// and its count, never a fragment - same rule, new component.
+const map3dSrc = src("src/components/Map3D.tsx");
+check("nav: 3-D map file detail carries only file + count, never a fragment", /<b>\{selFile\.file\}<\/b>/.test(map3dSrc) && /\{selFile\.count\} finding/.test(map3dSrc) && /live in this file/.test(map3dSrc));
 
 // --- 3. Full report carries detail AND redaction still holds ---
 // Fake secrets assembled from fragments at runtime (never literal -

@@ -20,6 +20,7 @@ import { triageFinding } from "../src/lib/triage";
 import { computeUsageForFindings } from "../src/lib/usage";
 import { buildPosture } from "../src/lib/scan";
 import { infraFindings } from "../src/lib/infra";
+import { scanTextForK8sRisks } from "../src/lib/iac-risks";
 import {
   fingerprintFrameworks,
   parseCargoToml,
@@ -299,6 +300,7 @@ const baseline = new Map<string, string>([
   ["SECURITY.md", "# Security\n"],
   [".github/dependabot.yml", "version: 2\n"],
   [".gitignore", ".env\nnode_modules\n*.pem\n"],
+  [".pre-commit-config.yaml", "repos:\n  - repo: https://github.com/gitleaks/gitleaks\n    rev: v8.30.1\n    hooks:\n      - id: gitleaks\n"],
 ]);
 const curlWorkflow = new Map([
   ...baseline,
@@ -330,14 +332,17 @@ const riskyK8s = new Map([[
   "k8s/deployment.yaml",
   "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  template:\n    spec:\n      hostIPC: true\n      containers:\n        - name: app\n          image: myapp:1.2.3\n          securityContext:\n            allowPrivilegeEscalation: true\n            privileged: false\n            runAsUser: 1000\n",
 ]]);
-const k8sFindings = infraFindings(riskyK8s);
+// K8s findings moved to scanTextForK8sRisks (Phase 22, supersedes
+// the old infra.ts k8sFindings); same conditions, per-line attribution.
+const k8sFindings = scanTextForK8sRisks({ path: "k8s/deployment.yaml", content: riskyK8s.get("k8s/deployment.yaml") ?? "" });
 check("posture: k8s hostIPC flagged", k8sFindings.some((f) => /host IPC/.test(f.title)));
 check("posture: k8s allowPrivilegeEscalation flagged", k8sFindings.some((f) => /privilege escalation/.test(f.title)));
 const cleanK8s = new Map([[
   "k8s/deployment.yaml",
-  "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: myapp:1.2.3\n          securityContext:\n            allowPrivilegeEscalation: false\n            privileged: false\n            runAsUser: 1000\n",
+  "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: myapp:1.2.3\n          securityContext:\n            allowPrivilegeEscalation: false\n            privileged: false\n            runAsUser: 1000\n          resources:\n            limits:\n              cpu: 500m\n              memory: 512Mi\n            requests:\n              cpu: 250m\n              memory: 256Mi\n",
 ]]);
-check("posture: clean k8s manifest stays quiet", infraFindings(cleanK8s).length === 0, infraFindings(cleanK8s).map((f) => f.title).join(";"));
+const cleanK8sFindings = scanTextForK8sRisks({ path: "k8s/deployment.yaml", content: cleanK8s.get("k8s/deployment.yaml") ?? "" });
+check("posture: clean k8s manifest stays quiet", cleanK8sFindings.length === 0, cleanK8sFindings.map((f) => f.title).join(";"));
 
 const riskyCompose = new Map([[
   "docker-compose.yml",

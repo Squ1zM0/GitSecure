@@ -3,8 +3,25 @@
 // statement. A sink called with only a constant string is never a
 // finding, and JSON.parse is never flagged. Every finding carries file,
 // line, severity, and a short fix.
+//
+// Phase 22 adds two web-config checks in a different shape. SRI on
+// HTML files (scanHtmlForWebConfig, called from scanTextForCodeRisks)
+// is per file, like the rules above, but it scans the whole tag, not
+// one line, because a tag can span lines. CSP (scanRepoWebConfig) is
+// repo level: a CSP can arrive as a <meta> tag in any HTML file or
+// as a header in _headers, vercel.json, or netlify.toml, so it needs
+// the whole files map and runs once per scan, flagging at most once
+// per repo. The siteprobe port adds the same split for hosting
+// config: per-file checks on vercel.json, _headers, netlify.toml,
+// Apache and nginx config (HSTS max-age and subdomains, CORS
+// wildcard with credentials, cookie flags, server version, TRACE,
+// in scanWebConfigFile) and the repo-level missing-HSTS check in
+// scanRepoWebConfig. Both live here because web-config is this
+// file's family; the repo-level hygiene checks live in hygiene.ts
+// instead.
 
 import type { PostureIssue, Severity } from "./types";
+import { isTestFilePath } from "./triage";
 
 type CodeRiskCategory = "code-risk" | "web-config" | "tls" | "xss" | "logging";
 
@@ -146,12 +163,141 @@ interface Rule {
   category: CodeRiskCategory;
   fix: string;
   detail: (hit: RuleHit) => string;
-  match: (line: string, lang: Lang) => RuleHit | null;
+  match: (line: string, lang: Lang, path?: string) => RuleHit | null;
 }
 
 function taintedAfter(line: string, m: RegExpExecArray): boolean {
   return isTainted(firstArg(line.slice(m.index + m[0].length)));
 }
+
+// A regex literal on a line, and a group that is quantified while its
+// body already holds a quantifier. The nested shape is built from
+// parts so this file never holds the shape next to its match, which
+// would trip the detector on its own source.
+const REGEX_LITERAL = /\/((?:\\.|[^\/\\\n])+)\/[dgimsuy]*/g;
+// Only an unbounded outer quantifier counts: a bounded repeat such
+// as {0,2} can match at most a few times, so it cannot blow up the
+// way (a+)+ can. {n,} with no upper bound is unbounded and counts.
+const NESTED_QUANT = new RegExp("\\([^)]*[+*][^)]*\\)(?:[+*]|\\{\\d*,\\})");
+
+/** True when a secret-like name is the assignment target on the line,
+ *  or part of a generator call name: the secret is what is being made,
+ *  not a word that happens to sit nearby. */
+const SECRET_TARGET = /\b[\w$]*(token|secret|key|password|passwd|pwd|apiKey|auth|session|nonce|otp|credential)[\w$]*\s*[:=]/i;
+const SECRET_GENERATOR = /\b[\w$]*(generate|create|make|build)[\w$]*(token|secret|key|password|passwd|pwd)[\w$]*\s*\(/i;
+function hasSecretTarget(line: string): boolean {
+  return SECRET_TARGET.test(line) || SECRET_GENERATOR.test(line);
+}
+
+/** Known default credential values. A real password in code is a
+ *  different finding; only these well known defaults count here. */
+const DEFAULT_VALUES = new Set(["password", "admin", "changeme", "letmein", "123456", "password123", "admin123", "default"]);
+
+// Post-quantum catalog (pqscan concepts, Apache-2.0; recommendations
+// paraphrased here, pqscan cited in each finding detail). Risk
+// classes: vulnerable means Shor-broken, classical-weak means broken
+// today with no quantum computer needed, weakened means Grover halves
+// the effective strength, safe means a NIST post-quantum standard or
+// adequate symmetric crypto. Safe families produce no finding.
+type PqRisk = "vulnerable" | "classical-weak" | "weakened" | "safe";
+const PQ_CATALOG: Record<string, { risk: PqRisk; advice: string }> = {
+  RSA: {
+    risk: "vulnerable",
+    advice: "Migrate key establishment to ML-KEM (FIPS 203), ideally hybrid X25519MLKEM768 during the transition. Migrate signatures to ML-DSA (FIPS 204) or SLH-DSA (FIPS 205).",
+  },
+  ECDSA: {
+    risk: "vulnerable",
+    advice: "Plan migration of signatures to ML-DSA (FIPS 204) or SLH-DSA (FIPS 205). Keep the algorithm behind a config or abstraction so it can be swapped.",
+  },
+  EdDSA: {
+    risk: "vulnerable",
+    advice: "Plan migration of signatures to ML-DSA (FIPS 204) or SLH-DSA (FIPS 205). Keep the algorithm behind a config or abstraction so it can be swapped.",
+  },
+  DSA: {
+    risk: "vulnerable",
+    advice: "DSA is deprecated. Plan migration of signatures to ML-DSA (FIPS 204) or SLH-DSA (FIPS 205).",
+  },
+  ECDH: {
+    risk: "vulnerable",
+    advice: "Migrate key agreement to ML-KEM (FIPS 203), ideally hybrid X25519MLKEM768 during the transition.",
+  },
+  DH: {
+    risk: "vulnerable",
+    advice: "Migrate key agreement to ML-KEM (FIPS 203), ideally hybrid X25519MLKEM768 during the transition.",
+  },
+  EC: {
+    risk: "vulnerable",
+    advice: "Migrate key establishment to ML-KEM (FIPS 203) and signatures to ML-DSA (FIPS 204) or SLH-DSA (FIPS 205).",
+  },
+  DES: {
+    risk: "classical-weak",
+    advice: "DES and 3DES are obsolete even without quantum computers. Replace with AES-256-GCM.",
+  },
+  RC4: {
+    risk: "classical-weak",
+    advice: "RC4 is broken. Replace with AES-256-GCM or ChaCha20-Poly1305.",
+  },
+  MD5: {
+    risk: "classical-weak",
+    advice: "MD5 is broken (collisions). Use SHA-256 or SHA-3.",
+  },
+  "SHA-1": {
+    risk: "classical-weak",
+    advice: "SHA-1 is broken (collisions). Use SHA-256 or SHA-3.",
+  },
+  "AES-128": {
+    risk: "weakened",
+    advice: "Grover halves the effective key strength. AES-128 is acceptable today; prefer AES-256 for long-lived data.",
+  },
+  "ML-KEM": { risk: "safe", advice: "NIST post-quantum KEM (FIPS 203). Prefer ML-KEM-768 or higher." },
+  "ML-DSA": { risk: "safe", advice: "NIST post-quantum signature (FIPS 204)." },
+  "SLH-DSA": { risk: "safe", advice: "NIST hash-based post-quantum signature (FIPS 205)." },
+  "AES-256": { risk: "safe", advice: "AES-256 is considered quantum-resistant." },
+};
+
+function pqDetail(family: string, what: string): string {
+  const entry = PQ_CATALOG[family];
+  if (!entry) return `${what} (pqscan: ${family}).`;
+  return `${what} (pqscan: ${family}, ${entry.risk}). ${entry.advice}`;
+}
+
+/** RSA key size in bits when the line is an RSA key generation call
+ *  with an explicit size, else null. pqscan escalates RSA under 2048
+ *  bits to critical: the size is read from the same line, as pqscan
+ *  does (its roadmap notes data-flow for key sizes is future work). */
+function rsaKeySize(line: string): number | null {
+  const js = /generateKeyPair(?:Sync)?\s*\(\s*['"`](?:rsa|rsa-pss)['"`][^)]*?modulusLength\s*:\s*(\d+)/i.exec(line);
+  if (js) return parseInt(js[1], 10);
+  const go = /\brsa\.GenerateKey\s*\(\s*[^,]+,\s*(\d+)/.exec(line);
+  if (go) return parseInt(go[1], 10);
+  const py = /\brsa\.generate_private_key\s*\([^)]*?key_size\s*=\s*(\d+)/.exec(line);
+  if (py) return parseInt(py[1], 10);
+  const forge = /pki\.rsa\.generateKeyPair\s*\(\s*\{[^}]*?bits\s*:\s*(\d+)/.exec(line);
+  if (forge) return parseInt(forge[1], 10);
+  return null;
+}
+
+/** Map a JCA algorithm string to its pqscan family, or null when it
+ *  is not quantum-vulnerable (AES, SHA-256, and friends). */
+function jcaFamily(raw: string): string | null {
+  const s = raw.split("/")[0].toUpperCase().replace(/_/g, "-");
+  if (/^(RSA|RSASSA|RSA-PSS|PS\d{3}|RS\d{3}|SHA\d+WITHRSA)$/.test(s)) return "RSA";
+  if (/^(ECDSA|ES\d{3}|SHA\d+WITHECDSA)$/.test(s)) return "ECDSA";
+  if (/^(ED25519|ED448|EDDSA)$/.test(s)) return "EdDSA";
+  if (/^(DSA|SHA\d+WITHDSA)$/.test(s)) return "DSA";
+  if (/^(ECDH|X25519|X448)$/.test(s)) return "ECDH";
+  if (/^(DH|DIFFIEHELLMAN|DIFFIE-HELLMAN)$/.test(s)) return "DH";
+  if (/^(EC|ECC)$/.test(s)) return "EC";
+  return null;
+}
+
+/** A whole-word secret name on a line. Shared by the two weak
+ *  random rules: weak-random-token fires on any of these words with
+ *  Math.random, so weak-random-secret must not fire the same line
+ *  again. A compound target (myToken) or a generator name
+ *  (generateToken) has no whole-word match here, so only the new
+ *  rule covers those shapes. */
+const WEAK_RANDOM_WORDS = /\b(?:token|secret|password|passwd|pwd|credential|otp|nonce|apiKey|auth|session|key)\b/i;
 
 const RULES: Rule[] = [
   {
@@ -168,7 +314,10 @@ const RULES: Rule[] = [
         const bare = /(^|[^.\w$])(exec|execSync)\s*\(/.exec(line);
         if (bare && taintedAfter(line, bare)) return { sink: bare[2] };
         const parenExec = /\)\s*\.\s*(exec|execSync)\s*\(/.exec(line);
-        if (parenExec && taintedAfter(line, parenExec)) return { sink: parenExec[1] };
+        // RegExp.exec is pattern matching, not a shell command: a line
+        // that builds a regex before the call is not executing
+        // anything. A parenthesised process handle still fires.
+        if (parenExec && taintedAfter(line, parenExec) && !/RegExp/.test(line.slice(0, parenExec.index))) return { sink: parenExec[1] };
         const sp = /\bspawn\s*\(/.exec(line);
         if (sp && /shell\s*:\s*true/.test(line) && taintedAfter(line, sp)) return { sink: "spawn" };
       }
@@ -297,7 +446,7 @@ const RULES: Rule[] = [
     detail: (hit) => `A token or secret is generated with ${hit.sink}, which an attacker can predict.`,
     match: (line, lang) => {
       if (!lang.code) return null;
-      if (!/\b(?:token|secret|password|passwd|pwd|credential|otp|nonce|apiKey|auth|session|key)\b/i.test(line)) return null;
+      if (!WEAK_RANDOM_WORDS.test(line)) return null;
       if (lang.js && /\bMath\s*\.\s*random\s*\(/.test(line)) return { sink: "Math.random" };
       if (lang.py && /\brandom\s*\.\s*random\s*\(/.test(line)) return { sink: "random.random" };
       return null;
@@ -469,6 +618,35 @@ const RULES: Rule[] = [
     },
   },
   {
+    // Phase 22, siteprobe port: a Server or X-Powered-By header
+    // that carries a version tells anyone who sees a response
+    // exactly which software version runs the site. Only a value
+    // with a version in it is flagged: a bare product name with no
+    // version is clean. Two shapes: a header-setting call with the
+    // name and value as separate arguments, and a single string
+    // holding name, colon, and value. The comment lines of this
+    // rule never hold a quoted header name next to a version, or
+    // the rule would trip on its own source.
+    id: "server-version-disclosure",
+    title: "Server header discloses a version",
+    severity: "low",
+    category: "web-config",
+    fix: "Send the header without a version, or drop it: a bare product name tells an attacker far less than a version they can look up flaws for.",
+    detail: (hit) => `A ${hit.sink} header is set with a version in the value, so anyone who sees a response learns exactly which software version runs the site.`,
+    match: (line, lang) => {
+      if (!lang.code) return null;
+      // A version in the value: a slash followed by a digit, or a
+      // dotted number. Without one of those on the line, there is
+      // nothing versioned to flag.
+      if (!/\/\d|\d+\.\d+/.test(line)) return null;
+      const named = /["'](Server|X-Powered-By)["']\s*[,)]/.exec(line);
+      if (named) return { sink: named[1] };
+      const inline = /["'](Server|X-Powered-By)\s*:\s*[^"']*\d/.exec(line);
+      if (inline) return { sink: inline[1] };
+      return null;
+    },
+  },
+  {
     id: "tls-verify-off",
     title: "TLS certificate validation disabled",
     severity: "high",
@@ -609,7 +787,731 @@ const RULES: Rule[] = [
       return null;
     },
   },
+  {
+    // Semgrep concept: prototype pollution. Written fresh as a line
+    // pattern; no registry rule is copied.
+    id: "prototype-pollution",
+    title: "Prototype pollution",
+    severity: "high",
+    category: "code-risk",
+    fix: "Never assign to __proto__ or constructor.prototype from input, and only merge keys you have allowlisted. Use Object.create(null) for maps built from input.",
+    detail: (hit) => `${hit.sink} lets input rewrite Object.prototype, which changes behaviour for every object in the process.`,
+    match: (line, lang) => {
+      if (!lang.js) return null;
+      // A bare __proto__ assignment is enough on its own: the target
+      // is the prototype chain, whatever the value is.
+      if (/\.__proto__\s*(?:=|\.)/.test(line)) return { sink: "__proto__ assignment" };
+      if (/\[\s*["']__proto__["']\s*\]\s*(?:=|\.)/.test(line)) return { sink: "__proto__ assignment" };
+      if (/\.constructor\s*\.\s*prototype\s*(?:=|\.)/.test(line)) return { sink: "constructor.prototype assignment" };
+      // Merge sinks only count with a user controlled source: merging
+      // a local object is ordinary code.
+      const merges: { re: RegExp; sink: string }[] = [
+        { re: /\bObject\s*\.\s*assign\s*\(/, sink: "Object.assign" },
+        { re: /\b_\s*\.\s*merge\s*\(/, sink: "_.merge" },
+        { re: /\b_\s*\.\s*extend\s*\(/, sink: "_.extend" },
+        { re: /\b_\s*\.\s*defaultsDeep\s*\(/, sink: "_.defaultsDeep" },
+      ];
+      for (const m of merges) {
+        const hit = m.re.exec(line);
+        if (!hit) continue;
+        const args = splitTopLevelArgs(line.slice(hit.index + hit[0].length));
+        if (args.slice(1).some((a) => isTainted(a) && USER_INPUT.test(a))) return { sink: m.sink };
+      }
+      return null;
+    },
+  },
+  {
+    // Semgrep concept: ReDoS. Written fresh as a line pattern; no
+    // registry rule is copied.
+    id: "redos",
+    title: "Regular expression denial of service (ReDoS)",
+    severity: "medium",
+    category: "code-risk",
+    fix: "Rewrite the pattern so a quantified group cannot match the same input in many ways: use a possessive quantifier or an atomic group where the language supports it, or anchor and simplify the pattern.",
+    detail: () => "A regex has a quantified group that itself contains a quantifier, so crafted input can make matching take exponentially long.",
+    match: (line, lang) => {
+      if (!lang.code) return null;
+      // Heuristic: it flags the shape, a quantified group holding a
+      // quantifier, not a proven exponential blowup. A comment or a
+      // string that mentions such a pattern can trip it, and a
+      // backtracking engine may still run a flagged pattern fast.
+      // A bounded outer repeat such as {0,2} does not count: it can
+      // match at most a few times, so it cannot blow up.
+      // Limitation is by design: this check is line based and has no
+      // regex engine to prove the blowup.
+      for (const lit of line.match(REGEX_LITERAL) ?? []) {
+        const body = lit.slice(1, lit.lastIndexOf("/"));
+        if (NESTED_QUANT.test(body)) return { sink: "nested quantifiers" };
+      }
+      return null;
+    },
+  },
+  {
+    // Semgrep concept: open redirect. Written fresh as a line pattern;
+    // no registry rule is copied.
+    id: "open-redirect",
+    title: "Open redirect",
+    severity: "medium",
+    category: "code-risk",
+    fix: "Only redirect to URLs on an allowlist of paths on this site. Reject or ignore a redirect target that points elsewhere.",
+    detail: (hit) => `A redirect target built from input is passed to ${hit.sink}, so an attacker can send users to a malicious site.`,
+    match: (line, lang) => {
+      if (!lang.code) return null;
+      const redir = /\bres\s*\.\s*redirect\s*\(/.exec(line);
+      if (redir) {
+        const args = splitTopLevelArgs(line.slice(redir.index + redir[0].length));
+        if (args.some((a) => isTainted(a) && USER_INPUT.test(a))) return { sink: "res.redirect" };
+      }
+      const loc = /(?:window\s*\.\s*)?location(?:\s*\.\s*href)?\s*=\s*(.+)$/.exec(line);
+      if (loc && isTainted(loc[1]) && USER_INPUT.test(loc[1])) return { sink: loc[0].includes("href") ? "location.href" : "location" };
+      return null;
+    },
+  },
+  {
+    // Semgrep concept: the cloud metadata endpoint as an SSRF target.
+    // Written fresh as a line pattern; no registry rule is copied.
+    id: "cloud-metadata-endpoint",
+    title: "Cloud metadata endpoint requested",
+    severity: "high",
+    category: "code-risk",
+    fix: "Never request the cloud metadata endpoint from application code. If instance data is needed, read it from configuration at deploy time.",
+    detail: () => "The code contacts the cloud instance metadata endpoint, which hands out credentials to anything that can make the server request it.",
+    match: (line, lang) => {
+      if (!lang.code) return null;
+      // Simple literal check: any occurrence counts, including one in
+      // a comment or a string, so a mention of the address trips it.
+      // Built from parts so this file never holds the literal next
+      // to its match, which would trip the detector on its own source.
+      const metaIp = "169" + ".254.169.254";
+      return line.includes(metaIp) ? { sink: "metadata endpoint" } : null;
+    },
+  },
+  {
+    // Bandit concept: hardcoded password. Written fresh as a line
+    // pattern; no Bandit check is copied. The detect-secrets keyword
+    // model is the same idea: an assignment to a secret-like name.
+    id: "default-credentials",
+    title: "Default credentials",
+    severity: "high",
+    category: "code-risk",
+    fix: "Remove the default password and require a real credential from configuration. Never ship a password that anyone can guess.",
+    detail: (hit) => `${hit.sink} is set to a well known default, so anyone who knows the default can sign in.`,
+    match: (line, lang) => {
+      if (!lang.code) return null;
+      const m = /\b([\w$]*(?:password|passwd|pwd|secret)[\w$]*)\s*[:=]\s*["']([^"']+)["']/i.exec(line);
+      if (!m) return null;
+      // The value must be one of the known defaults: a real password
+      // in code is a different finding, and ordinary words that
+      // happen to sit next to a password name are not defaults.
+      if (!DEFAULT_VALUES.has(m[2].toLowerCase())) return null;
+      return { sink: m[1] };
+    },
+  },
+  {
+    // Bandit concept: weak randomness used for security. Written fresh
+    // as a line pattern; no Bandit check is copied. The JS Math.random
+    // case with a whole-word secret name on the line is already covered
+    // by weak-random-token, so this rule stays quiet there and fires
+    // only the shapes that rule cannot see: a compound target
+    // (myToken) or a generator call name (generateToken), plus Java
+    // Math.random, which the old rule does not cover at all. The
+    // other languages and the other Python random calls are unique to
+    // this rule, so one line gets one finding.
+    id: "weak-random-secret",
+    title: "Weak random used for a secret",
+    severity: "medium",
+    category: "code-risk",
+    fix: "Generate secrets with a cryptographic random source, such as crypto.randomBytes, the secrets module, or crypto/rand.",
+    detail: (hit) => `A secret is generated with ${hit.sink}, which an attacker can predict.`,
+    match: (line, lang) => {
+      if (!lang.code) return null;
+      if (!hasSecretTarget(line)) return null;
+      if (lang.js && /\bMath\s*\.\s*random\s*\(/.test(line)) {
+        if (WEAK_RANDOM_WORDS.test(line)) return null;
+        return { sink: "Math.random" };
+      }
+      if (lang.java && /\bMath\s*\.\s*random\s*\(/.test(line)) return { sink: "Math.random" };
+      if (lang.py && /\brandom\s*\.\s*(choice|randint|randrange|uniform)\s*\(/.test(line)) return { sink: "random.choice" };
+      if (lang.go && /\brand\s*\.\s*(Int|Intn|Float64|Read)\s*\(/.test(line)) return { sink: "rand.Intn" };
+      if (lang.java && /\bnew\s+Random\s*\(/.test(line)) return { sink: "new Random" };
+      if (lang.rb && (/\brand\s*\(/.test(line) || /\bRandom\s*\.\s*new\b/.test(line))) return { sink: "rand" };
+      return null;
+    },
+  },
+  {
+    // pqscan concept (Apache-2.0): quantum-vulnerable asymmetric
+    // crypto usage. Passive code rules only, written fresh as line
+    // patterns; the active probers and honeypot are not ported. A
+    // bare use is enough: no tainted input is needed for a crypto
+    // choice. Findings in test files are skipped, as pqscan
+    // downgrades test-file findings to info.
+    id: "pq-quantum-vulnerable",
+    title: "Quantum-vulnerable cryptography",
+    severity: "high",
+    category: "code-risk",
+    fix: "Inventory this usage for post-quantum migration: keep the algorithm behind a config or abstraction so it can be swapped for a NIST post-quantum standard.",
+    detail: (hit) => pqDetail(hit.note ?? "RSA", `${hit.sink} uses a quantum-vulnerable algorithm`),
+    match: (line, lang, path) => {
+      if (!lang.code) return null;
+      if (path && isTestFilePath(path)) return null;
+      // RSA under 2048 bits is reported by pq-rsa-small-key at
+      // critical instead of here, so one usage gets one finding.
+      const size = rsaKeySize(line);
+      const smallRsa = size !== null && size < 2048;
+      if (lang.js) {
+        const kp = /generateKeyPair(?:Sync)?\s*\(\s*['"`](rsa-pss|rsa|ec|ed25519|ed448|dsa|dh|x25519|x448)['"`]/i.exec(line);
+        if (kp) {
+          const alg = kp[1].toLowerCase();
+          const family = alg === "rsa" || alg === "rsa-pss" ? "RSA" : alg === "ec" ? "EC" : alg === "ed25519" || alg === "ed448" ? "EdDSA" : alg === "dsa" ? "DSA" : alg === "dh" ? "DH" : "ECDH";
+          if (!(smallRsa && family === "RSA")) return { sink: "generateKeyPair", note: family };
+        }
+        if (/createECDH\s*\(/.test(line)) return { sink: "createECDH", note: "ECDH" };
+        if (/\bcreateDiffieHellman\s*\(/.test(line) || /\bcreateDiffieHellmanGroup\s*\(/.test(line) || /\bgetDiffieHellman\s*\(/.test(line)) return { sink: "DiffieHellman", note: "DH" };
+        const sign = /create(?:Sign|Verify)\s*\(\s*['"`]([^'"`]+)['"`]/.exec(line);
+        if (sign && /^(?:(?:RSA-)?SHA\d+(?:WithRSA)?|ecdsa-with-SHA\d+|SHA\d+with(?:RSA|ECDSA|DSA))$/i.test(sign[1])) {
+          return { sink: sign[0].startsWith("createVerify") ? "createVerify" : "createSign", note: /ecdsa/i.test(sign[1]) ? "ECDSA" : "RSA" };
+        }
+        const wc = /name\s*:\s*['"`](RSA-OAEP|RSASSA-PKCS1-v1_5|RSA-PSS|ECDSA|ECDH|Ed25519|X25519)['"`]/.exec(line);
+        if (wc) {
+          const name = wc[1];
+          const family = name === "ECDSA" ? "ECDSA" : name === "ECDH" || name === "X25519" ? "ECDH" : name === "Ed25519" ? "EdDSA" : "RSA";
+          return { sink: "WebCrypto", note: family };
+        }
+        const lib = /(?:require\s*\(\s*|from\s+)['"`](node-rsa|elliptic|secp256k1|@noble\/curves(?:\/[\w-]+)?|@noble\/ed25519|tweetnacl|jsrsasign)['"`]/.exec(line);
+        if (lib) {
+          const name = lib[1];
+          const family = name === "node-rsa" || name === "jsrsasign" ? "RSA" : name.includes("ed25519") || name === "tweetnacl" ? "EdDSA" : "ECDSA";
+          return { sink: name, note: family };
+        }
+        if (/pki\.rsa\.generateKeyPair\s*\(/.test(line)) {
+          if (!smallRsa) return { sink: "node-forge RSA", note: "RSA" };
+        }
+      }
+      if (lang.py) {
+        const gen = /\b(rsa|ec|dsa|dh)\.generate_(private_key|parameters)\s*\(/.exec(line);
+        if (gen) {
+          const kind = gen[1];
+          const family = kind === "ec" ? "EC" : kind === "rsa" ? "RSA" : kind === "dsa" ? "DSA" : "DH";
+          if (!(smallRsa && family === "RSA")) return { sink: `${kind}.generate_${gen[2]}`, note: family };
+        }
+        const ed = /\b(Ed25519|Ed448|X25519|X448)PrivateKey\.generate\s*\(/.exec(line);
+        if (ed) {
+          const name = ed[1];
+          return { sink: `${name}PrivateKey`, note: name === "X25519" || name === "X448" ? "ECDH" : "EdDSA" };
+        }
+        const imp = /from\s+Crypto(?:dome)?\.PublicKey\s+import\s+(RSA|ECC|DSA)/.exec(line);
+        if (imp) {
+          const family = imp[1] === "ECC" ? "EC" : imp[1];
+          return { sink: `Crypto.PublicKey.${imp[1]}`, note: family };
+        }
+      }
+      if (lang.go) {
+        const gen = /\b(rsa|ecdsa|ed25519|dsa)\.GenerateKey\s*\(/.exec(line);
+        if (gen) {
+          const kind = gen[1];
+          const family = kind === "rsa" ? "RSA" : kind === "ecdsa" ? "ECDSA" : kind === "ed25519" ? "EdDSA" : "DSA";
+          if (!(smallRsa && family === "RSA")) return { sink: `${kind}.GenerateKey`, note: family };
+        }
+        const curve = /\becdh\.(P256|P384|P521|X25519)\s*\(\)/.exec(line);
+        if (curve) return { sink: `ecdh.${curve[1]}`, note: "ECDH" };
+      }
+      if (lang.java) {
+        const jca = /(KeyPairGenerator|Signature|KeyAgreement|Cipher|KeyFactory)\.getInstance\s*\(\s*"([\w\-/]+)"/.exec(line);
+        if (jca) {
+          const family = jcaFamily(jca[2]);
+          if (family) return { sink: jca[1], note: family };
+        }
+      }
+      return null;
+    },
+  },
+  {
+    // pqscan concept: RSA under 2048 bits is breakable classically
+    // right now, so it escalates to critical (catalog severityFor).
+    id: "pq-rsa-small-key",
+    title: "RSA key under 2048 bits",
+    severity: "critical",
+    category: "code-risk",
+    fix: "Generate RSA keys of at least 2048 bits, and plan migration to ML-KEM (FIPS 203) for key establishment.",
+    detail: (hit) => `An RSA ${hit.note} bit key is breakable classically right now, and quantum-vulnerable too (pqscan: RSA, vulnerable, under 2048 bits is critical). ${PQ_CATALOG.RSA.advice}`,
+    match: (line, lang, path) => {
+      if (!lang.code) return null;
+      if (path && isTestFilePath(path)) return null;
+      const size = rsaKeySize(line);
+      if (size === null || size >= 2048) return null;
+      return { sink: "RSA key too small", note: String(size) };
+    },
+  },
+  {
+    // pqscan concept: JWT signed with a quantum-vulnerable algorithm
+    // (RS, PS, ES, EdDSA). The none algorithm stays with jwt-none.
+    id: "pq-jwt-alg",
+    title: "JWT signed with a quantum-vulnerable algorithm",
+    severity: "high",
+    category: "code-risk",
+    fix: "Plan migration of JWT signatures to ML-DSA (FIPS 204) or SLH-DSA (FIPS 205). Keep the signing algorithm behind a config so it can be swapped.",
+    detail: (hit) => pqDetail(hit.note ?? "RSA", `JWT signed with ${hit.sink}`),
+    match: (line, lang, path) => {
+      if (!lang.code) return null;
+      if (path && isTestFilePath(path)) return null;
+      const m = /\balg(?:orithms?)?["']?\s*[:=]\s*\[?\s*['"`](?:((?:RS|PS|ES)\d{3})|(EdDSA))['"`]/.exec(line);
+      if (!m) return null;
+      const alg = m[1] ?? m[2];
+      const family = alg === "EdDSA" ? "EdDSA" : alg.startsWith("ES") ? "ECDSA" : "RSA";
+      return { sink: alg, note: family };
+    },
+  },
+  {
+    // pqscan concepts: weak hashes and ciphers. MD5, SHA-1, DES and
+    // RC4 are already flagged by the weak-hash and broken-cipher
+    // rules; this rule covers the gaps they miss (3DES and Go
+    // weak-crypto imports) so one line gets one finding. The broken
+    // cipher rule already returns null for 3DES lines, so there is
+    // no double flag there either.
+    id: "pq-classical-weak",
+    title: "Classically weak cipher or hash (pqscan)",
+    severity: "high",
+    category: "code-risk",
+    fix: "Replace 3DES with AES-256-GCM. Replace a Go weak-crypto import with SHA-256 or SHA-3.",
+    detail: (hit) => pqDetail(hit.note ?? "DES", `${hit.sink} is classically weak`),
+    match: (line, lang, path) => {
+      if (!lang.code) return null;
+      if (path && isTestFilePath(path)) return null;
+      if (/(cipher|Cipher|createCipher|getInstance|encrypt|decrypt|algorithm)/i.test(line)) {
+        // The name must end at a quote, slash, or dash, so a longer
+        // word that merely starts with a 3DES name does not count.
+        // The suffix is a single character class, not a quantified
+        // group, so this pattern does not trip the ReDoS rule.
+        const triple = /["'](des-ede3?|desede|3des|tripledes)(["'\/\-]|$)/i.exec(line);
+        if (triple) return { sink: triple[1], note: "DES" };
+      }
+      if (lang.go) {
+        const imp = /"crypto\/(md5|sha1|des|rc4)"/.exec(line);
+        if (imp) {
+          const family = imp[1] === "md5" ? "MD5" : imp[1] === "sha1" ? "SHA-1" : imp[1] === "des" ? "DES" : "RC4";
+          return { sink: `crypto/${imp[1]}`, note: family };
+        }
+      }
+      return null;
+    },
+  },
+  {
+    // pqscan concept: AES-128 is Grover-weakened, acceptable today
+    // but half strength against a quantum attacker.
+    id: "pq-aes128-weakened",
+    title: "AES-128 is Grover-weakened (pqscan)",
+    severity: "low",
+    category: "code-risk",
+    fix: "Prefer AES-256 for long-lived data. AES-128 is acceptable today but Grover halves its effective strength.",
+    detail: (hit) => pqDetail("AES-128", `${hit.sink} is Grover-weakened`),
+    match: (line, lang, path) => {
+      if (!lang.code) return null;
+      if (path && isTestFilePath(path)) return null;
+      if (!/(cipher|Cipher|createCipher|getInstance|encrypt|decrypt|algorithm)/i.test(line)) return null;
+      const m = /["']aes[-_]?128(?:-[a-z0-9]+)?["']/i.exec(line);
+      if (!m) return null;
+      return { sink: "AES-128", note: "AES-128" };
+    },
+  },
 ];
+
+/** Phase 22: Subresource Integrity on HTML files. A <script> or
+ *  stylesheet <link> that loads from an external host without an
+ *  integrity hash runs whatever the host serves, so a compromised
+ *  CDN owns the page. One finding per tag. The tag may span lines,
+ *  so the content is scanned whole and the line is counted back from
+ *  the match offset. HTML comments are blanked first (newlines kept,
+ *  so offsets and line numbers stay right) because a commented-out
+ *  tag loads nothing. A same-origin file loaded by absolute URL is
+ *  flagged too: the scanner cannot know the site's own host, so any
+ *  http(s) or protocol-relative URL counts as external. An empty
+ *  integrity attribute counts as missing. */
+function scanHtmlForWebConfig(path: string, content: string): PostureIssue[] {
+  const findings: PostureIssue[] = [];
+  const stripped = content.replace(/<!--[\s\S]*?-->/g, (c) => c.replace(/[^\n]/g, " "));
+  const lineOf = (offset: number): number => stripped.slice(0, offset).split("\n").length;
+  const slug = path.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  const isExternal = (url: string): boolean => /^https?:\/\//i.test(url) || url.startsWith("//");
+  const attr = (tag: string, name: string): string | null => {
+    const m = new RegExp(`${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>"']+))`, "i").exec(tag);
+    return m ? (m[1] ?? m[2] ?? m[3] ?? null) : null;
+  };
+  const hasIntegrity = (tag: string): boolean => {
+    const value = attr(tag, "integrity");
+    return value !== null && value.trim() !== "";
+  };
+  for (const m of stripped.matchAll(/<script\b[^>]*>/gi)) {
+    const tag = m[0];
+    const src = attr(tag, "src");
+    if (!src || !isExternal(src)) continue;
+    if (hasIntegrity(tag)) continue;
+    findings.push({
+      id: `code-risk-sri-no-integrity-${slug}-${lineOf(m.index ?? 0)}`,
+      title: "External script loaded without an integrity hash",
+      severity: "medium",
+      detail: `${path} loads ${src} from an external host with no integrity hash, so a compromised or changed file at that URL runs in the page as-is.`,
+      fix: `Add an integrity hash to the script tag, for example integrity="sha384-..." with crossorigin="anonymous", generated from the exact file you mean to load.`,
+      category: "web-config",
+      file: path,
+      line: lineOf(m.index ?? 0),
+    });
+  }
+  for (const m of stripped.matchAll(/<link\b[^>]*>/gi)) {
+    const tag = m[0];
+    // SRI applies to stylesheets. Other link kinds (icon, canonical,
+    // preconnect) do not execute, so they are never flagged.
+    const rel = attr(tag, "rel");
+    if (!rel || !/\bstylesheet\b/i.test(rel)) continue;
+    const href = attr(tag, "href");
+    if (!href || !isExternal(href)) continue;
+    if (hasIntegrity(tag)) continue;
+    findings.push({
+      id: `code-risk-sri-no-integrity-${slug}-${lineOf(m.index ?? 0)}`,
+      title: "External stylesheet loaded without an integrity hash",
+      severity: "medium",
+      detail: `${path} loads ${href} from an external host with no integrity hash, so a compromised or changed file at that URL styles the page as-is and can hide or reshape content.`,
+      fix: `Add an integrity hash to the link tag, for example integrity="sha384-..." with crossorigin="anonymous", generated from the exact file you mean to load.`,
+      category: "web-config",
+      file: path,
+      line: lineOf(m.index ?? 0),
+    });
+  }
+  return findings;
+}
+
+/** Phase 22: Content-Security-Policy and HSTS, repo level. A CSP can
+ *  arrive as a <meta> tag in any HTML file or as a header in
+ *  _headers, vercel.json, or netlify.toml, so the check needs the
+ *  whole files map and runs once per scan (the coordinator wires it
+ *  into buildPosture next to scanRepoHygiene), not once per file: at
+ *  most one finding per repo, and only when the repo has HTML files
+ *  at all. A repo with no HTML has no page to protect, so it is
+ *  clean. A CSP named only in a comment does not count.
+ *
+ *  HSTS missing is the same shape (siteprobe port): the trigger is
+ *  wider, any HTML file or any web config file, because a site
+ *  served from config alone still needs the header. HSTS counts as
+ *  present when the header name appears anywhere in the map: that
+ *  includes a header-setting call in code, and it also means a mere
+ *  mention in a doc suppresses the finding, which is the safe
+ *  direction for a missing check. Weak HSTS values (short max-age,
+ *  no includeSubDomains) are per-file findings in
+ *  scanWebConfigFile, not here. Limitation: a repo that sets HSTS
+ *  only through a helper that hides the literal header name (for
+ *  example helmet with defaults) is flagged missing; the fix tells
+ *  the reader to set the header explicitly. */
+export function scanRepoWebConfig(files: Map<string, string>): PostureIssue[] {
+  const out: PostureIssue[] = [];
+  // Only an HTML file with real markup counts as a page. A bare
+  // verification file (for example Google's site-verification file,
+  // one text line and no tags) is not a page that needs a CSP or
+  // HSTS, and flagging it would be noise.
+  const htmlFiles = [...files.entries()]
+    .filter(([p, content]) => /\.html?$/i.test(p) && /<(html|head|body|script|form|!doctype)\b/i.test(content))
+    .map(([p]) => p)
+    .sort();
+  if (htmlFiles.length > 0) {
+    const hasCspMeta = [...files.entries()].some(
+      ([p, content]) => /\.html?$/i.test(p) && /<meta\b[^>]*http-equiv\s*=\s*["']?content-security-policy["']?/i.test(content),
+    );
+    const hasCspHeader = [...files.entries()].some(([p, content]) => {
+      const base = p.split("/").pop() ?? "";
+      if (base === "vercel.json") return /content-security-policy/i.test(content);
+      if (base === "_headers" || base === "netlify.toml") {
+        return content.split("\n").some((line) => {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith("#")) return false;
+          return /content-security-policy/i.test(trimmed);
+        });
+      }
+      return false;
+    });
+    if (!hasCspMeta && !hasCspHeader) {
+      out.push({
+        id: "no-content-security-policy",
+        title: "No Content-Security-Policy",
+        severity: "medium",
+        detail: `The repo serves ${htmlFiles.length} HTML file${htmlFiles.length === 1 ? "" : "s"} (first: ${htmlFiles[0]}) with no Content-Security-Policy anywhere: no CSP <meta> tag in any HTML file and no CSP header in _headers, vercel.json, or netlify.toml. Without a CSP, an injected script runs with the page's full privileges.`,
+        fix: "Add a Content-Security-Policy, either as a <meta http-equiv=\"Content-Security-Policy\"> tag in each HTML file or as a Content-Security-Policy header in _headers, vercel.json, or netlify.toml.",
+        category: "web-config",
+      });
+    }
+  }
+  const hasWebConfig = [...files.keys()].some((p) => isWebConfigFile(p));
+  if (htmlFiles.length > 0 || hasWebConfig) {
+    const hasHsts = [...files.values()].some((content) => /strict-transport-security/i.test(content));
+    if (!hasHsts) {
+      out.push({
+        id: "missing-hsts",
+        title: "No Strict-Transport-Security header",
+        severity: "medium",
+        detail: "The repo serves a site (it has HTML files or web config) but sets no Strict-Transport-Security header anywhere, so a first visit over plain HTTP can be intercepted and the browser never learns to require HTTPS.",
+        fix: "Add a Strict-Transport-Security header with max-age=31536000; includeSubDomains (and preload once you are sure every subdomain serves HTTPS), in _headers, vercel.json, netlify.toml, or your nginx config.",
+        category: "web-config",
+      });
+    }
+  }
+  return out;
+}
+
+// --- Web config files (Phase 22, siteprobe port) ---
+
+/** Files that configure the headers a site sends. vercel.json,
+ *  _headers, and netlify.toml are the hosting configs; .htaccess,
+ *  httpd.conf, and apache2.conf are Apache; nginx.conf and any
+ *  .conf under an nginx path are nginx. These are not code files,
+ *  so the RULES loop never sees them; the config scanner below
+ *  runs instead. */
+function isWebConfigFile(path: string): boolean {
+  const base = path.split("/").pop() ?? "";
+  if (["vercel.json", "_headers", "netlify.toml", ".htaccess", "httpd.conf", "apache2.conf", "nginx.conf"].includes(base)) return true;
+  if (/\.conf$/i.test(path) && /nginx/i.test(path)) return true;
+  return false;
+}
+
+interface ConfigHeader {
+  name: string;
+  value: string;
+  line: number;
+}
+
+/** One HSTS year, in seconds. The preload bar and the common
+ *  recommendation; anything under it is a short max-age. */
+const HSTS_MIN_MAX_AGE = 31536000;
+
+/** A version in a header value: a slash followed by a digit, or a
+ *  dotted number. */
+const VERSION_IN_VALUE = /\/\d|\d+\.\d+/;
+
+/** The cookie header name, built from parts so this file itself
+ *  never holds the literal next to a value, which would trip the
+ *  cookie-flags rule in the self-scan. */
+const COOKIE_HEADER = "set-" + "cookie";
+
+/** Which of the three cookie flags a value is missing. Shared
+ *  shape with the cookie-flags code rule, which keeps its own
+ *  copy so neither rule depends on the other. */
+function missingCookieFlags(value: string): string[] {
+  const lower = value.toLowerCase();
+  const out: string[] = [];
+  if (!lower.includes("httponly")) out.push("HttpOnly");
+  if (!lower.includes("secure")) out.push("Secure");
+  if (!lower.includes("samesite")) out.push("SameSite");
+  return out;
+}
+
+/** Pull the headers a config file sets, with line numbers. vercel.json
+ *  holds {key, value} objects; _headers holds Name: value lines;
+ *  netlify.toml holds Name = "value" lines; nginx holds add_header
+ *  Name "value" lines. A _headers path line has no colon, so it
+ *  never matches; a value starting with a slash is a path, not a
+ *  header value, so it is skipped. */
+function extractHeaders(path: string, content: string): ConfigHeader[] {
+  const base = path.split("/").pop() ?? "";
+  const out: ConfigHeader[] = [];
+  if (base === "vercel.json") {
+    for (const m of content.matchAll(/"key"\s*:\s*"([^"]+)"\s*,\s*"value"\s*:\s*"([^"]*)"/gi)) {
+      out.push({ name: m[1], value: m[2], line: content.slice(0, m.index ?? 0).split("\n").length });
+    }
+    return out;
+  }
+  if (base === "_headers") {
+    content.split("\n").forEach((line, idx) => {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("/")) return;
+      const m = /^([A-Za-z][A-Za-z0-9-]*)\s*:\s*(.+?)\s*$/.exec(trimmed);
+      if (!m || m[2].startsWith("/")) return;
+      out.push({ name: m[1], value: m[2], line: idx + 1 });
+    });
+    return out;
+  }
+  if (base === "netlify.toml") {
+    content.split("\n").forEach((line, idx) => {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) return;
+      const m = /^([A-Za-z][A-Za-z0-9-]*)\s*=\s*["']([^"']*)["']/.exec(trimmed);
+      if (!m) return;
+      out.push({ name: m[1], value: m[2], line: idx + 1 });
+    });
+    return out;
+  }
+  // nginx: add_header lines only. server_tokens and TraceEnable
+  // are handled by their own scans below, not as headers.
+  content.split("\n").forEach((line, idx) => {
+    const m = /^\s*add_header\s+([A-Za-z][A-Za-z0-9-]*)\s+["']([^"']*)["']/i.exec(line);
+    if (!m) return;
+    out.push({ name: m[1], value: m[2], line: idx + 1 });
+  });
+  return out;
+}
+
+/** Phase 22, siteprobe port. Siteprobe scans a live site by
+ *  fetching it; GitSecure scans repos, so only the repo-config
+ *  equivalent of each check is ported here. Live-site-only checks
+ *  are dropped, not approximated: CORS Origin reflection (needs a
+ *  live Origin probe), HTTP methods probed over OPTIONS, and the
+ *  HTTP-to-HTTPS redirect. What is ported, per config file:
+ *  HSTS with a short max-age or no includeSubDomains; CORS
+ *  wildcard origin together with credentials; a cookie header
+ *  without HttpOnly, Secure, or SameSite; a Server or
+ *  X-Powered-By header carrying a version; nginx server_tokens
+ *  on; Apache TraceEnable On. The missing-HSTS check is repo
+ *  level and lives in scanRepoWebConfig, not here. TRACE has no
+ *  nginx form: nginx allows TRACE unless it is blocked, and the
+ *  absence of a block is not flagged. CORS in code is already
+ *  covered by the cors-open rule; only the wildcard-with-
+ *  credentials combination is new, and only in config. */
+function scanWebConfigFile(path: string, content: string): PostureIssue[] {
+  const findings: PostureIssue[] = [];
+  const base = path.split("/").pop() ?? "";
+  const slug = path.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  const headers = extractHeaders(path, content);
+  const byName = (name: string): ConfigHeader[] => headers.filter((h) => h.name.toLowerCase() === name);
+
+  // HSTS: one finding per weakness per directive. A directive with
+  // no max-age at all is weaker than a short one: browsers ignore
+  // a Strict-Transport-Security header with no max-age.
+  for (const h of byName("strict-transport-security")) {
+    const maxAge = /max-age\s*=\s*(\d+)/i.exec(h.value)?.[1];
+    if (maxAge === undefined) {
+      findings.push({
+        id: `code-risk-weak-hsts-maxage-${slug}-${h.line}`,
+        title: "HSTS header has no max-age",
+        severity: "low",
+        detail: `${path} sets a Strict-Transport-Security header with no max-age, so browsers ignore it and the site gets no HSTS protection.`,
+        fix: "Set max-age to at least 31536000 (one year), for example max-age=31536000; includeSubDomains.",
+        category: "web-config",
+        file: path,
+        line: h.line,
+      });
+    } else if (Number(maxAge) < HSTS_MIN_MAX_AGE) {
+      findings.push({
+        id: `code-risk-weak-hsts-maxage-${slug}-${h.line}`,
+        title: "HSTS max-age is short",
+        severity: "low",
+        detail: `${path} sets Strict-Transport-Security with max-age=${maxAge}, under one year, so the protection lapses quickly for returning visitors.`,
+        fix: "Set max-age to at least 31536000 (one year), for example max-age=31536000; includeSubDomains.",
+        category: "web-config",
+        file: path,
+        line: h.line,
+      });
+    }
+    if (!/includeSubDomains/i.test(h.value)) {
+      findings.push({
+        id: `code-risk-hsts-no-subdomains-${slug}-${h.line}`,
+        title: "HSTS does not cover subdomains",
+        severity: "low",
+        detail: `${path} sets Strict-Transport-Security without includeSubDomains, so subdomains stay reachable over plain HTTP.`,
+        fix: "Add includeSubDomains to the Strict-Transport-Security value, for example max-age=31536000; includeSubDomains.",
+        category: "web-config",
+        file: path,
+        line: h.line,
+      });
+    }
+  }
+
+  // CORS wildcard with credentials. The wildcard alone is already
+  // covered by the cors-open rule in code; the dangerous part is
+  // the combination, so both directives must be in this file. The
+  // detail names the two headers without writing the wildcard
+  // assignment literally, or the cors-open rule would trip on this
+  // file's own source.
+  const origin = byName("access-control-allow-origin").find((h) => h.value.trim() === "*");
+  const creds = byName("access-control-allow-credentials").find((h) => /^true$/i.test(h.value.trim()));
+  if (origin && creds) {
+    findings.push({
+      id: `code-risk-cors-wildcard-credentials-${slug}-${origin.line}`,
+      title: "CORS allows any origin with credentials",
+      severity: "high",
+      detail: `${path} sets the allow-origin header to any origin and also sets the allow-credentials header to true, so any website can make credentialed requests to this site. Browsers refuse the combination, but the server still offers it, and non-browser clients honour it.`,
+      fix: "Allow only the specific origins this app needs instead of any origin, and keep credentials off unless a named origin needs them.",
+      category: "web-config",
+      file: path,
+      line: origin.line,
+    });
+  }
+
+  // Cookie flags in config: the code form is the cookie-flags
+  // rule; this is the same check on headers set in config.
+  for (const h of byName(COOKIE_HEADER)) {
+    const missing = missingCookieFlags(h.value);
+    if (missing.length === 0) continue;
+    findings.push({
+      id: `code-risk-cookie-flags-${slug}-${h.line}`,
+      title: "Cookie set without security flags",
+      severity: "low",
+      detail: `${path} sets a cookie without ${missing.join(", ")}.`,
+      fix: "Set HttpOnly, Secure, and SameSite on every cookie.",
+      category: "web-config",
+      file: path,
+      line: h.line,
+    });
+  }
+
+  // Server version disclosure in config. Only a value carrying a
+  // version is flagged; a bare product name is clean.
+  for (const h of headers) {
+    const lower = h.name.toLowerCase();
+    if (lower !== "server" && lower !== "x-powered-by") continue;
+    if (!VERSION_IN_VALUE.test(h.value)) continue;
+    findings.push({
+      id: `code-risk-server-version-disclosure-${slug}-${h.line}`,
+      title: "Server header discloses a version",
+      severity: "low",
+      detail: `${path} sets a ${h.name} header to ${h.value}, which names a version, so anyone who sees a response learns exactly which software version runs the site.`,
+      fix: "Send the header without a version, or drop it: a bare product name tells an attacker far less than a version they can look up flaws for.",
+      category: "web-config",
+      file: path,
+      line: h.line,
+    });
+  }
+
+  // nginx server_tokens on: nginx then puts its version in the
+  // Server header and on error pages. Only an nginx file can carry
+  // it; off (or absent) is clean.
+  const isNginx = base === "nginx.conf" || /nginx/i.test(path);
+  if (isNginx) {
+    content.split("\n").forEach((line, idx) => {
+      if (/^\s*server_tokens\s+on\s*;/i.test(line)) {
+        findings.push({
+          id: `code-risk-server-tokens-on-${slug}-${idx + 1}`,
+          title: "nginx server_tokens is on",
+          severity: "low",
+          detail: `${path} sets server_tokens on, so nginx puts its version in the Server header and on error pages.`,
+          fix: "Set server_tokens off in the nginx config.",
+          category: "web-config",
+          file: path,
+          line: idx + 1,
+        });
+      }
+    });
+  }
+
+  // Apache TraceEnable On: the TRACE method stays enabled, which
+  // allows cross-site tracing. Off (or absent) is clean. nginx
+  // has no equivalent directive and is deliberately not covered:
+  // TRACE is on there unless blocked, and the absence of a block
+  // is not a finding.
+  const isApache = [".htaccess", "httpd.conf", "apache2.conf"].includes(base) || /\.conf$/i.test(base);
+  if (isApache) {
+    content.split("\n").forEach((line, idx) => {
+      if (/^\s*TraceEnable\s+On\b/i.test(line)) {
+        findings.push({
+          id: `code-risk-trace-enabled-${slug}-${idx + 1}`,
+          title: "TRACE method is enabled",
+          severity: "medium",
+          detail: `${path} sets TraceEnable On, so the server answers TRACE requests, which an attacker can use for cross-site tracing to read headers the page was not meant to expose.`,
+          fix: "Set TraceEnable Off in the Apache config.",
+          category: "web-config",
+          file: path,
+          line: idx + 1,
+        });
+      }
+    });
+  }
+
+  return findings;
+}
 
 /** Scan one file for dangerous code patterns and web config issues.
  *  One finding per rule per line; the first matching sink on the line
@@ -617,6 +1519,13 @@ const RULES: Rule[] = [
 export function scanTextForCodeRisks(file: { path: string; content: string }): PostureIssue[] {
   const findings: PostureIssue[] = [];
   if (!file.content) return findings;
+  // Phase 22: HTML files carry the SRI checks above, not the code
+  // rules - an .html file has no code language, so it returns here.
+  // Web config files carry the siteprobe checks in
+  // scanWebConfigFile, for the same reason.
+  const ext = extOf(file.path);
+  if (ext === "html" || ext === "htm") return scanHtmlForWebConfig(file.path, file.content);
+  if (isWebConfigFile(file.path)) return scanWebConfigFile(file.path, file.content);
   const lang = langOf(extOf(file.path));
   if (!lang.code) return findings;
   const lines = file.content.split("\n");
@@ -624,7 +1533,7 @@ export function scanTextForCodeRisks(file: { path: string; content: string }): P
   lines.forEach((line, idx) => {
     const lineNo = idx + 1;
     for (const rule of RULES) {
-      const hit = rule.match(line, lang);
+      const hit = rule.match(line, lang, file.path);
       if (!hit) continue;
       const key = `${rule.id}:${lineNo}:${hit.sink}`;
       if (seen.has(key)) continue;

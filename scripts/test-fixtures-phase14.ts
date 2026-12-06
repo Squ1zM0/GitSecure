@@ -38,6 +38,7 @@ import { checkDependencies } from "../src/lib/osv";
 import { buildPosture } from "../src/lib/scan";
 import { envFileFinding } from "../src/lib/secrets";
 import { detectInfraFrameworks, infraFindings } from "../src/lib/infra";
+import { scanTextForK8sRisks } from "../src/lib/iac-risks";
 import type { Dependency } from "../src/lib/types";
 
 let failures = 0;
@@ -85,10 +86,22 @@ const EXPECTED_ADVISORIES: Record<string, string[]> = {
     "RUSTSEC-2023-0005", "RUSTSEC-2025-0023", "RUSTSEC-2026-0386",
   ],
   "laravel/framework": [
-    "GHSA-5vg9-5847-vvmq", "GHSA-63hm-g96r-2m2q", "GHSA-78fx-h6xr-vch4",
-    "GHSA-crmm-hgp2-wgrp", "GHSA-f9x3-7vq9-cph6", "GHSA-gv7v-rgg6-548h",
-    "GHSA-jh5r-qr3c-85q8",
+    "GHSA-559m-v249-7qw2", "GHSA-5vg9-5847-vvmq", "GHSA-5xc4-gpwg-p8wq",
+    "GHSA-63hm-g96r-2m2q", "GHSA-6pxv-c29g-cc5h", "GHSA-6rv8-qj5v-p8ch",
+    "GHSA-78fx-h6xr-vch4", "GHSA-8h64-cpq2-9h2g", "GHSA-9966-43cq-4mpr",
+    "GHSA-c25c-x5r7-2v5m", "GHSA-cgwv-q695-mj8g", "GHSA-ch34-gjmh-c4hp",
+    "GHSA-cq3g-fj94-c8p3", "GHSA-crmm-hgp2-wgrp", "GHSA-cvfq-f547-rv2g",
+    "GHSA-f3ph-5p6j-34xr", "GHSA-f9x3-7vq9-cph6", "GHSA-gv7v-rgg6-548h",
+    "GHSA-gvpq-g4gw-8p4x", "GHSA-h2hg-mfj4-rg7q", "GHSA-h84h-g58v-xg2h",
+    "GHSA-hmj2-jgmw-v4m4", "GHSA-hv67-wfqj-w9xv", "GHSA-hxc4-wvjf-r59p",
+    "GHSA-jh5r-qr3c-85q8", "GHSA-v5ch-g375-82r6", "GHSA-vfxr-r8f8-gfmp",
+    "GHSA-ww2c-pqp9-rvrq", "GHSA-wwq3-m3j5-wv66",
   ],
+  // Symfony http-kernel v6.3.8 gained one advisory after the Nov 26
+  // snapshot (GHSA-wg5q-m2ww-f3c9, fixed in 6.4.50); the generated
+  // fixture keeps the vulnerable version by design, so it is pinned
+  // here. Refreshed Dec 6, 2026.
+  "symfony/http-kernel": ["GHSA-wg5q-m2ww-f3c9"],
   "org.springframework:spring-core": [
     "GHSA-659m-px2c-25wj", "GHSA-jmp9-x22r-554x", "GHSA-r4q3-7g4q-x89m",
   ],
@@ -144,7 +157,7 @@ async function main() {
       `got ${found.length}: ${found.filter((id) => !want.includes(id)).join(", ") || "same set"}`,
     );
   }
-  check("generated fixtures: total is 73, the old committed-fixture total", genVulns.length === 73, `got ${genVulns.length}`);
+  check("generated fixtures: total is 96, the old committed-fixture total refreshed Dec 6, 2026 (Laravel 7 to 29, symfony 0 to 1)", genVulns.length === 96, `got ${genVulns.length}`);
   check("generated fixtures: total matches the expected ID sets", genVulns.length === expectedTotal, `${genVulns.length} vs ${expectedTotal}`);
 
   // --- (a2) Posture equivalence: generated vite config + infra + .env ---
@@ -172,17 +185,29 @@ async function main() {
     "Dockerfile downloads a file with ADD",
     "Dockerfile has no HEALTHCHECK",
     "Dockerfile runs as root",
-    "Kubernetes container image is not pinned to a version",
-    "Kubernetes container runs as root (UID 0)",
-    "Kubernetes container runs privileged",
-    "Kubernetes pod uses the host network",
     "Possible secret passed as a Docker build argument",
     "Terraform provider random has no version constraint",
   ].sort();
   check(
-    "generated Tier 3 fixtures yield the same 10 infra posture items",
+    "generated Tier 3 fixtures yield the same 6 infra posture items (the 4 K8s items moved to scanTextForK8sRisks, Phase 22)",
     infraTitles.length === expectedInfra.length && infraTitles.every((t, i) => t === expectedInfra[i]),
     infraTitles.join("; "),
+  );
+  // The 4 K8s items from the same fixture, plus the 2 resource
+  // findings the new scanner adds (the fixture manifest sets no
+  // limits or requests), all through scanTextForK8sRisks.
+  const t3k8s = scanTextForK8sRisks({ path: "tests/fixtures/fake-repo-tier3/k8s/deployment.yaml", content: t3gen.get("k8s/deployment.yaml") ?? "" });
+  const t3k8sHas = (rule: string) => t3k8s.some((f) => f.id.startsWith(`k8s-${rule}-`));
+  check(
+    "generated Tier 3 fixtures yield the same 6 K8s posture items via scanTextForK8sRisks",
+    t3k8s.length === 6 &&
+      t3k8sHas("host-namespace") &&
+      t3k8sHas("image-latest") &&
+      t3k8sHas("privileged") &&
+      t3k8sHas("run-as-root") &&
+      t3k8sHas("missing-limits") &&
+      t3k8sHas("missing-requests"),
+    t3k8s.map((f) => f.id).join("; "),
   );
   // The relative-key map (as test-tier3.ts uses it) additionally
   // surfaces the unpinned-action finding — real detector behaviour,
@@ -196,8 +221,12 @@ async function main() {
   // The whole generated set through buildPosture, with the real repo
   // files that clear the non-fixture items present, and fixture maps
   // keyed with repo-prefixed paths exactly as the real scan sees them:
-  // exactly the 14 fixture-driven posture items from the inventory,
-  // nothing else.
+  // exactly the 17 fixture-driven posture items from the inventory,
+  // nothing else. Phase 22: the 4 infra-kubernetes items moved to
+  // scanTextForK8sRisks (6 k8s items now, the 4 plus the 2 resource
+  // findings the fixture manifest earns by setting no limits or
+  // requests), and the Tier 3 vercel.json earns a missing-hsts
+  // finding (a web config with no HSTS header).
   const prefixMap = (m: Map<string, string>, prefix: string) =>
     new Map([...m].map(([k, v]) => [`${prefix}${k}`, v] as [string, string]));
   const combined = new Map<string, string>([
@@ -207,6 +236,7 @@ async function main() {
     ["SECURITY.md", "x"],
     [".github/dependabot.yml", "x"],
     [".gitignore", ".env\nnode_modules\n*.pem\n"],
+    [".pre-commit-config.yaml", "repos:\n  - repo: https://github.com/gitleaks/gitleaks\n    rev: v8.30.1\n    hooks:\n      - id: gitleaks\n"],
   ]);
   const postureIds = buildPosture(combined).map((p) => p.id).sort();
   const expectedPostureIds = [
@@ -215,18 +245,21 @@ async function main() {
     "infra-dockerfile-downloads-a-file-with-add",
     "infra-dockerfile-has-no-healthcheck",
     "infra-dockerfile-runs-as-root",
-    "infra-kubernetes-container-image-is-not-pinned-to-a-version",
-    "infra-kubernetes-container-runs-as-root-uid-0-",
-    "infra-kubernetes-container-runs-privileged",
-    "infra-kubernetes-pod-uses-the-host-network",
     "infra-possible-secret-passed-as-a-docker-build-argument",
     "infra-terraform-provider-random-has-no-version-constraint",
+    "k8s-host-namespace-tests-fixtures-fake-repo-tier3-k8s-deployment-yaml-10",
+    "k8s-image-latest-tests-fixtures-fake-repo-tier3-k8s-deployment-yaml-13",
+    "k8s-missing-limits-tests-fixtures-fake-repo-tier3-k8s-deployment-yaml-12",
+    "k8s-missing-requests-tests-fixtures-fake-repo-tier3-k8s-deployment-yaml-12",
+    "k8s-privileged-tests-fixtures-fake-repo-tier3-k8s-deployment-yaml-15",
+    "k8s-run-as-root-tests-fixtures-fake-repo-tier3-k8s-deployment-yaml-16",
+    "missing-hsts",
     "vite-vite-dev-server-bound-to-0-0-0-0",
     "vite-vite-plugins-in-use",
     "vite-vite-variables-are-public-by-design",
   ].sort();
   check(
-    "generated fixtures through buildPosture give exactly the 14 fixture-driven posture items",
+    "generated fixtures through buildPosture give exactly the 17 fixture-driven posture items",
     postureIds.length === expectedPostureIds.length && postureIds.every((id, i) => id === expectedPostureIds[i]),
     postureIds.join(", "),
   );
@@ -351,7 +384,7 @@ async function main() {
     ...[...loadCommittedDir(join(ROOT, "tests/fixtures/fake-repo-tier3"))].map(([k, v]) => [`tests/fixtures/fake-repo-tier3/${k}`, v] as [string, string]),
   ]);
   const committedFixturePosture = buildPosture(
-    new Map([...committedFixtures, ["SECURITY.md", "x"], [".github/dependabot.yml", "x"], [".gitignore", ".env\nnode_modules\n*.pem\n"]]),
+    new Map([...committedFixtures, ["SECURITY.md", "x"], [".github/dependabot.yml", "x"], [".gitignore", ".env\nnode_modules\n*.pem\n"], [".pre-commit-config.yaml", "repos:\n  - repo: https://github.com/gitleaks/gitleaks\n    rev: v8.30.1\n    hooks:\n      - id: gitleaks\n"]]),
   );
   const fixtureDrivenLeft = committedFixturePosture.filter(
     (p) => p.id === "env-committed" || p.id.startsWith("vite-") || p.id.startsWith("infra-"),

@@ -120,7 +120,12 @@ check("web config: res cookie with flags is clean", scanOne("app.js", j("res.", 
 const jwtHit = scanOne("app.js", j("algorithms", ": ", "[", '"none"', "]"));
 check("web config: JWT algorithms none flagged", jwtHit.length === 1 && jwtHit[0].severity === "high" && jwtHit[0].category === "web-config", jwtHit.map((f) => f.title).join("; "));
 check("web config: JWT sign with none algorithm flagged", has(scanOne("app.js", j("jwt.", "sign", "(", "payload", ", ", "secret", ", ", "{ algorithm: ", '"none"', " }", ")")), "jwt-none"));
-check("web config: JWT sign with RS256 is clean", scanOne("app.js", j("jwt.", "sign", "(", "payload", ", ", "secret", ", ", "{ algorithm: ", '"RS256"', " }", ")")).length === 0);
+// RS256 is a signed algorithm, so jwt-none stays quiet; pq-jwt-alg
+// flags it as quantum-vulnerable instead (Phase 22, pqscan). The
+// assertion is scoped to jwt-none because the fixture now carries a
+// finding from the newer rule by design.
+const rs256Jwt = scanOne("app.js", j("jwt.", "sign", "(", "payload", ", ", "secret", ", ", "{ algorithm: ", '"RS256"', " }", ")"));
+check("web config: JWT sign with RS256 is clean of jwt-none", !has(rs256Jwt, "jwt-none") && has(rs256Jwt, "pq-jwt-alg"));
 
 // --- Other ---
 check("other: SHA pinned action is not a code risk finding", scanOne(".github/workflows/ci.yml", "- uses: actions/checkout@" + FAKE_SHA).length === 0);

@@ -1,0 +1,9 @@
+# Pre-commit hooks for GitSecure. The gitleaks hook blocks a commit
+# that contains a secret, so a credential never reaches git history.
+# (GitSecure's own scanner flags a repo with no pre-commit secret
+# scanning config; this file is the fix for that finding on this repo.)
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks

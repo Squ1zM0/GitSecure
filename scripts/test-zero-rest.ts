@@ -229,7 +229,13 @@ async function main() {
     console.log(`live scan: ${wallMs}ms, score ${full.score}/${full.grade}, files ${full.counts.filesScanned}, history commits ${full.counts.historyCommitsScanned}`);
     console.log(`fetch calls by host during the scan: ${[...hosts.entries()].map(([h, n]) => `${h}=${n}`).join(", ") || "(none)"}`);
     check("live full scan made ZERO api.github.com requests", scanApiCalls === 0, `${scanApiCalls} calls`);
-    check("live full scan still scores 73/C (Phase 19: script injection in network-validation.yml)", full.score === 73 && full.grade === "C", `${full.score}/${full.grade}`);
+    // Phase 22: 66/C, down from 73/C. Two genuine new findings on
+    // TechDirect, both verified by hand: no pre-commit secret
+    // scanning config (low, 2) and a job using actions/github-script
+    // (a token-write action) with no permissions block in
+    // .github/workflows/network-validation.yml (medium, 5). The
+    // Phase 19 script-injection finding is still there.
+    check("live full scan scores 66/C (Phase 22: pre-commit + token-write action with no permissions)", full.score === 66 && full.grade === "C", `${full.score}/${full.grade}`);
     check("live full scan reports the default branch (main)", full.branch === "main", full.branch);
     check("live full scan pinned a 40-hex HEAD sha", /^[0-9a-f]{40}$/.test(full.commit), full.commit);
     if (liveHead.ok) {

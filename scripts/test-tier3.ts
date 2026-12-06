@@ -11,9 +11,10 @@ import {
   parseDockerfile,
   parseWorkflowActions,
 } from "../src/lib/infra";
+import { scanTextForK8sRisks } from "../src/lib/iac-risks";
 
 // Phase 14: the risky Tier 3 configs (Dockerfile, k8s/deployment.yaml,
-// main.tf) are generated at test time by scripts/fixture-gen.ts — the
+// main.tf) are generated at test time by scripts/fixture-gen.ts - the
 // committed files keep only the clean ones (docker-compose.yml,
 // ci.yml, supabase/config.toml, vercel.json). loadFakeRepoTier3()
 // overlays the generated contents on the committed ones, so every
@@ -27,7 +28,7 @@ const FAKE_SHA = "ab12".repeat(10);
 
 let failures = 0;
 function check(name: string, ok: boolean, extra = "") {
-  console.log(`${ok ? "PASS" : "FAIL"}  ${name}${extra ? ` — ${extra}` : ""}`);
+  console.log(`${ok ? "PASS" : "FAIL"}  ${name}${extra ? ` - ${extra}` : ""}`);
   if (!ok) failures++;
 }
 
@@ -86,14 +87,21 @@ check("Terraform range still counts as constrained (no unpinned finding)", !infr
 
 // --- Findings: present, plain-English, with an exact fix ---
 check("USER-root finding present", hasTitle(/runs as root/));
-check("only one Dockerfile root finding (no duplicate no-USER finding)", findings.filter((f) => f.title === "Dockerfile runs as root").length === 1 && !hasTitle(/no USER/), `${findings.filter((f) => /root/i.test(f.title)).length} root findings total (Dockerfile + k8s)`);
+check("only one Dockerfile root finding (no duplicate no-USER finding)", findings.filter((f) => f.title === "Dockerfile runs as root").length === 1 && !hasTitle(/no USER/), `${findings.filter((f) => /root/i.test(f.title)).length} root findings total (Dockerfile only; K8s findings moved to scanTextForK8sRisks below)`);
 check("latest base image finding present", hasTitle(/base image is not pinned/));
 check("secret-looking ARG finding present", hasTitle(/build argument/));
 check("remote ADD finding present", hasTitle(/downloads a file with ADD/));
-check("privileged finding present", hasTitle(/privileged/));
-check("hostNetwork finding present", hasTitle(/host network/));
-check("runAsUser 0 finding present", hasTitle(/runs as root \(UID 0\)/));
-check("latest k8s image finding present", hasTitle(/container image is not pinned/));
+// --- Findings: Kubernetes (moved to scanTextForK8sRisks, Phase 22) --
+// The old k8sFindings in infra.ts is removed; the same Tier 3 fixture
+// manifest now goes through the new scanner, which supersedes it with
+// per-line attribution and more rules. The four checks below are the
+// same assertions test-tier3 made before the move, on the same fixture.
+const k8sFixture = scanTextForK8sRisks({ path: "k8s/deployment.yaml", content: files.get("k8s/deployment.yaml") ?? "" });
+const k8sHas = (id: string) => k8sFixture.some((f) => f.id.startsWith(`k8s-${id}-`));
+check("privileged finding present", k8sHas("privileged"));
+check("hostNetwork finding present", k8sHas("host-namespace"));
+check("runAsUser 0 finding present", k8sHas("run-as-root"));
+check("latest k8s image finding present", k8sHas("image-latest"));
 check("unpinned provider finding present (random)", findings.some((f) => f.title.includes("random") && /no version constraint/.test(f.title)));
 check("unpinned action finding present (setup-node)", hasTitle(/Action is not pinned/));
 check("no finding for the pinned aws provider", !findings.some((f) => f.title.includes("aws")));
@@ -104,7 +112,7 @@ const noUser = new Map([["Dockerfile", "FROM node:20-alpine\nCMD [\"node\", \"in
 check("Dockerfile with no USER is flagged (runs as root by default)", infraFindings(noUser).some((f) => /no USER/.test(f.title)));
 const clean = new Map<string, string>([
   ["Dockerfile", "FROM node:20-alpine\nWORKDIR /app\nCOPY . .\nUSER node\nHEALTHCHECK CMD curl -f http://localhost/health || exit 1\nCMD [\"node\", \"index.js\"]\n"],
-  ["k8s/deployment.yaml", "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: myapp:1.2.3\n          securityContext:\n            privileged: false\n            runAsUser: 1000\n"],
+  ["k8s/deployment.yaml", "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: myapp:1.2.3\n          securityContext:\n            privileged: false\n            runAsUser: 1000\n          resources:\n            limits:\n              cpu: 500m\n              memory: 512Mi\n            requests:\n              cpu: 250m\n              memory: 256Mi\n"],
   [".github/workflows/ci.yml", "jobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n"],
   ["main.tf", 'terraform {\n  required_providers {\n    aws = {\n      source = "hashicorp/aws"\n      version = "5.0.0"\n    }\n  }\n}\nprovider "aws" {}\n'],
 ]);

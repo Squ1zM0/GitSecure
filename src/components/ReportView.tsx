@@ -112,7 +112,7 @@ export default function ReportView({ report, paused }: { report: FullReport; pau
           (2026-11-27, Freddy: the map view needs to exist even when
           there are no test keys). The empty state (no-secrets text
           in the list view, repo-only map in the map view) lives
-          inside SecretsList / UsageMap. */}
+          inside SecretsList / Map3D. */}
         <SecretsList secrets={report.secrets} posture={report.posture} owner={report.owner} repo={report.repo} branch={report.branch} />
       </div>
 

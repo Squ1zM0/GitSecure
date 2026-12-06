@@ -469,89 +469,6 @@ function dockerfileFindings(path: string, content: string): InfraFinding[] {
   return out;
 }
 
-function k8sFindings(path: string, content: string): InfraFinding[] {
-  const out: InfraFinding[] = [];
-  if (!isK8sManifest(content)) return out;
-  if (/^\s*hostNetwork:\s*true\s*$/im.test(content)) {
-    out.push({
-      title: "Kubernetes pod uses the host network",
-      detail: `${path} sets hostNetwork: true, so the pod shares the host's network namespace and can see host network traffic and ports. Fix: remove hostNetwork: true and expose the pod through a Service instead.`,
-      severity: "high",
-      file: path,
-      category: "container",
-    });
-  }
-  if (/^\s*hostPID:\s*true\s*$/im.test(content)) {
-    out.push({
-      title: "Kubernetes pod uses the host PID namespace",
-      detail: `${path} sets hostPID: true, so the pod can see and signal processes on the host. Fix: remove hostPID: true.`,
-      severity: "high",
-      file: path,
-      category: "container",
-    });
-  }
-  if (/^\s*hostIPC:\s*true\s*$/im.test(content)) {
-    out.push({
-      title: "Kubernetes pod uses the host IPC namespace",
-      detail: `${path} sets hostIPC: true, so the pod shares the host's inter-process communication namespace and can see host IPC objects. Fix: remove hostIPC: true.`,
-      severity: "high",
-      file: path,
-      category: "container",
-    });
-  }
-  if (/^\s*allowPrivilegeEscalation:\s*true\s*$/im.test(content)) {
-    out.push({
-      title: "Kubernetes container allows privilege escalation",
-      detail: `${path} sets allowPrivilegeEscalation: true, so a process in the container can gain more privileges than the container started with. Fix: set allowPrivilegeEscalation: false.`,
-      severity: "high",
-      file: path,
-      category: "container",
-    });
-  }
-  if (/^\s*privileged:\s*true\s*$/im.test(content)) {
-    out.push({
-      title: "Kubernetes container runs privileged",
-      detail: `${path} sets privileged: true, giving the container full access to the host - effectively root on the node. Fix: remove privileged: true and grant only the specific Linux capabilities the container needs.`,
-      severity: "high",
-      file: path,
-      category: "container",
-    });
-  }
-  if (/^\s*runAsUser:\s*0\s*$/m.test(content)) {
-    out.push({
-      title: "Kubernetes container runs as root (UID 0)",
-      detail: `${path} sets runAsUser: 0, so the container runs as root. Fix: set runAsUser to a non-zero UID, e.g. runAsUser: 1000, and make sure the image supports running as that user.`,
-      severity: "medium",
-      file: path,
-      category: "container",
-    });
-  }
-  if (/^\s*runAsNonRoot:\s*false\s*$/m.test(content)) {
-    out.push({
-      title: "Kubernetes container allows running as root",
-      detail: `${path} sets runAsNonRoot: false, so the container is allowed to run as root. Fix: set runAsNonRoot: true and set runAsUser to a non-zero UID.`,
-      severity: "medium",
-      file: path,
-      category: "container",
-    });
-  }
-  for (const line of content.split("\n")) {
-    const m = /^\s*image:\s*["']?([^\s"'#]+)["']?/.exec(line);
-    if (!m) continue;
-    const parsed = parseDockerImage(m[1]);
-    if (parsed && parsed.unpinned) {
-      out.push({
-        title: "Kubernetes container image is not pinned to a version",
-        detail: `${path} runs container image ${m[1]} with no pinned version (tag "latest" or no tag), so a redeploy can silently pull a different image. Fix: pin the image to a specific versioned tag or a digest, e.g. image: myapp:1.2.3.`,
-        severity: "medium",
-        file: path,
-        category: "container",
-      });
-    }
-  }
-  return out;
-}
-
 function workflowFindings(path: string, content: string): InfraFinding[] {
   // NOTE: pull_request_target is already flagged by scan.ts posture -
   // deliberately not repeated here. persist-credentials is default
@@ -691,9 +608,10 @@ export function infraFindings(files: Map<string, string>): InfraFinding[] {
     } else if (base === "docker-compose.yml" || base === "docker-compose.yaml" || base === "compose.yml" || base === "compose.yaml") {
       out.push(...composeFindings(path, content));
     } else if (/\.ya?ml$/.test(path)) {
-      // Oddly named YAML: a Kubernetes manifest or a compose file.
-      if (isK8sManifest(content)) out.push(...k8sFindings(path, content));
-      else if (/^\s*services:/m.test(content)) out.push(...composeFindings(path, content));
+      // Oddly named YAML: a compose file. Kubernetes manifests are
+      // scanned by scanTextForK8sRisks (iac-risks.ts), which supersedes
+      // the old k8sFindings with per-line attribution and more rules.
+      if (/^\s*services:/m.test(content)) out.push(...composeFindings(path, content));
     }
   }
   return out;

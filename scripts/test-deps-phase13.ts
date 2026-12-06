@@ -122,28 +122,30 @@ check("Phase 13: zod pinned at 4.6.7", pinned.get("npm:zod") === "4.6.7", String
 // --- Kept-vulnerable fixtures must still flag (detection coverage) ---
 const kept: [string, number][] = [
   ["github.com/labstack/echo/v4", 28],
-  ["laravel/framework", 7],
+  ["laravel/framework", 29],
   ["org.springframework:spring-core", 3],
   ["vite", 23],
   ["tokio", 9],
   ["Flask", 2],
   ["rails", 1],
+  ["symfony/http-kernel", 1],
 ];
 for (const [name, measured] of kept) {
   const found = byPkg(name);
   check(`Phase 13: kept-vulnerable ${name} still flags (>=1 advisory, measured ${measured})`, found.length >= 1, `got ${found.length}, measured ${measured} on 2026-11-26`);
 }
 
-// --- Generated-fixture total (Phase 14: the 73 live in the generated
+// --- Generated-fixture total (Phase 14: the 96 live in the generated
 // test-time fixtures now, not in the committed tree — the committed
-// tree total is 0, proven by scripts/test-fixtures-phase14.ts) ---
+// tree total is 0, proven by scripts/test-fixtures-phase14.ts).
+// Refreshed Dec 6, 2026: Laravel 7 to 29, symfony 0 to 1 (OSV drift). ---
 const sevCount: Record<string, number> = {};
 for (const v of vulns) sevCount[v.severity] = (sevCount[v.severity] ?? 0) + 1;
 const weights: Record<string, number> = { critical: 15, high: 10, medium: 5, low: 2, info: 0 };
 let deduction = 0;
 for (const v of vulns) deduction += weights[v.severity] ?? 0;
-check("Phase 13: generated kept-vulnerable fixtures flag 73 total (was 197)", vulns.length === 73, `got ${vulns.length} (${JSON.stringify(sevCount)})`);
-check("Phase 13: vuln deduction is 206 (was 547)", deduction === 206, `got ${deduction}`);
+check("Phase 13: generated kept-vulnerable fixtures flag 96 total (was 197)", vulns.length === 96, `got ${vulns.length} (${JSON.stringify(sevCount)})`);
+check("Phase 13: vuln deduction is 252 (was 547)", deduction === 252, `got ${deduction}`);
 check("Phase 13: no critical or high vulns remain", (sevCount.critical ?? 0) === 0 && (sevCount.high ?? 0) === 0, JSON.stringify(sevCount));
 
 console.log(failures === 0 ? "\nAll Phase 13 dep checks passed." : `\n${failures} Phase 13 dep check(s) FAILED.`);

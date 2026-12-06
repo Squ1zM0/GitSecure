@@ -428,21 +428,6 @@ details.group[open ] .group-body { animation: group-in 180ms ease; }
 @keyframes group-in { from { opacity: 0; } to { opacity: 1; } }
 .map-legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
 .map-legend b { color: var(--text); }
-.map-wrap { overflow-x: auto; }
-.map-wrap svg { display: block; width: 100%; min-width: 280px; height: auto; }
-.map-node { cursor: pointer; }
-.map-node circle { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 2; transition: fill 120ms ease; }
-.map-node text { font-size: 10px; fill: var(--text); }
-/* Phase 15 finding 4: a label sitting outside its node gets a halo in
- * the surface colour, so a dashed usage edge passing behind the text
- * cannot strike it through. Inside-node text (counts, S-numbers)
- * sits on solid fill and needs none. */
-.map-node text.map-label { paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; }
-.map-node:hover circle:not(.map-hit), .map-node:focus-visible circle:not(.map-hit) { fill: var(--accent); }
-.map-node:focus-visible { outline: none; }
-.map-node:focus-visible circle:not(.map-hit) { stroke: var(--focus); stroke-width: 3; }
-.map-centre { fill: var(--accent-strong); }
-.map-centre-text { fill: var(--on-accent); }
 
 /* ---- Phase 11: verdict sections, dead ends, usage map ------------ */
 .verdict-section { border-top: 1px solid var(--line); }
@@ -457,56 +442,22 @@ details.group[open ] .group-body { animation: group-in 180ms ease; }
 }
 .dead-end-note { background: var(--surface-muted); border-radius: 8px; padding: 8px 12px; }
 .usage-line { background: var(--surface-muted); border-radius: 8px; padding: 8px 12px; }
-.map-edge { stroke: var(--accent); stroke-width: 2; transition: opacity 150ms ease; }
-.map-edge-test { stroke-dasharray: 5 4; }
-.map-edge-own { stroke: var(--line); stroke-width: 1.5; }
-.map-edge-track { opacity: 1; }
-.map-edge-dim { opacity: 0.12; }
-.map-node circle.map-hit { fill: transparent; stroke: none; }
-.map-finding-node circle:not(.map-hit) { fill: var(--surface); stroke: var(--accent); stroke-width: 2; transition: fill 120ms ease, opacity 150ms ease; }
-.map-finding-node:hover circle:not(.map-hit), .map-finding-node:focus-visible circle:not(.map-hit) { fill: var(--accent-soft); }
-.map-finding-deadend circle:not(.map-hit) { fill: var(--surface-muted); stroke: var(--muted); stroke-dasharray: 3 3; }
-.map-finding-deadend text { fill: var(--muted); }
-.map-node-selected circle:not(.map-hit) { stroke: var(--focus); stroke-width: 3; }
-.map-dim { opacity: 0.35; }
 .map-track-detail { background: var(--surface-muted); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 10px 14px; margin-top: 10px; }
 .map-track-detail p { margin: var(--space-2) 0; }
-button.file-chip { margin: 3px; padding: 6px 10px; font-size: 13px; font-weight: 600; min-height: 44px; /* Phase 15 finding 12: same ≥44 px rule as copy-btn - no 36 px exception. */ }
 
-/* ---- Phase 18: dynamic usage-map plane --------------------------- */
-/* The plane is a fixed-height viewport: the svg fills it (width and
- * height 100%, no viewBox - world units are screen pixels through
- * the one <g transform>), overflow hidden clips panned content, and
- * touch-action none keeps every gesture inside the box. The old
- * .map-wrap overflow rule is untouched - FileMap still uses it. */
+/* ---- 3-D map plane (Dec 5, 2026: the 3-D view replaced the 2-D
+ * plane) ------------------------------------------------------------ */
+/* The plane is a fixed-height viewport: the three.js canvas fills
+ * it (width and height 100%), overflow hidden clips it, and
+ * touch-action none (set inline on the plane) keeps every swipe
+ * inside the box. Node and edge labels are canvas sprites with
+ * their halo drawn in code (see makeLabelSprite in Map3D.tsx) -
+ * there are no SVG node/edge rules left. */
 .map-plane { height: 540px; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; }
-.map-plane svg { display: block; width: 100%; height: 100%; touch-action: none; }
+.map-plane canvas { display: block; width: 100%; height: 100%; }
 .map-plane:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .map-toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
 .map-toolbar button { min-height: 44px; padding: 6px 12px; }
-/* The world group animates its transform (150 ms) unless reduced
- * motion is set - then the component omits this class and the view
- * jump-cuts. (The global reduced-motion rule also forces
- * transition: none as a backstop.) */
-.map-animated { transition: transform 150ms ease; }
-/* Edge labels: same halo as node labels so an edge passing behind
- * the text cannot strike it through. Kept as its own rule so the
- * Phase 15 halo check on .map-node text.map-label still matches. */
-text.map-edge-label { font-size: 9px; fill: var(--text); paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; }
-/* Edges are focusable buttons: the focus ring lands on the visible
- * line, the same treatment nodes get. */
-.map-edge-focus:focus-visible { outline: none; }
-.map-edge-focus:focus-visible .map-edge { stroke: var(--focus); stroke-width: 3; }
-/* Neighbours of the selected node get an accent ring. */
-.map-node.map-neighbour circle:not(.map-hit) { stroke: var(--accent); stroke-width: 3; }
-/* The centre node is a button too, without the .map-node fill (its
- * own .map-centre fill must win). */
-.map-centre-node { cursor: pointer; }
-.map-centre-node:focus-visible { outline: none; }
-.map-centre-node:focus-visible .map-centre { stroke: var(--focus); stroke-width: 3; }
-/* Pinned-node mark: a small SVG pin glyph above the node circle. */
-.map-pinned-mark path { fill: var(--accent); }
-.map-pinned-mark circle { fill: var(--surface); }
 .map-breadcrumb { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
 .map-breadcrumb button { min-height: 44px; padding: 6px 10px; }
 .map-hint { font-size: 13px; color: var(--muted); }

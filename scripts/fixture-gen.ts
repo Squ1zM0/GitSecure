@@ -77,7 +77,7 @@ export const GENERATED_TIER2_APP_CSPROJ =
 export const GENERATED_TIER3_DOCKERFILE =
   `# Fake-repo fixture for Tier 3 infra tests. Placeholder values only —\n# no real images, hosts, or credentials.\nFROM node:20-alpine AS build\nWORKDIR /app\nCOPY package.json ./\nRUN npm ci\nCOPY . .\nRUN npm run build\n\nFROM node:latest\nWORKDIR /app\nCOPY --from=build /app/dist ./dist\nARG API_TOKEN\nUSER root\nADD https://example.com/releases/fake-app.tar.gz /tmp/fake-app.tar.gz\nCMD ["node", "dist/index.js"]\n`;
 
-/** Old tests/fixtures/fake-repo-tier3/k8s/deployment.yaml (4 posture items: hostNetwork, myapp:latest, privileged, runAsUser 0). */
+/** Old tests/fixtures/fake-repo-tier3/k8s/deployment.yaml (6 posture items under scanTextForK8sRisks, Phase 22: hostNetwork, myapp:latest, privileged, runAsUser 0, plus missing limits and missing requests). */
 export const GENERATED_TIER3_K8S_DEPLOYMENT_YAML =
   `# Fake-repo fixture for Tier 3 infra tests. Placeholder values only.\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: fake-app\nspec:\n  replicas: 1\n  template:\n    spec:\n      hostNetwork: true\n      containers:\n        - name: app\n          image: myapp:latest\n          securityContext:\n            privileged: true\n            runAsUser: 0\n`;
 

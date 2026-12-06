@@ -10,6 +10,7 @@
 
 import { buildPosture } from "../src/lib/scan";
 import { infraFindings, parseWorkflowUses } from "../src/lib/infra";
+import { scanTextForK8sRisks } from "../src/lib/iac-risks";
 import { biggestProblem, explainScore } from "../src/lib/score";
 
 let failures = 0;
@@ -156,7 +157,8 @@ check(
 );
 
 // ---------------------------------------------------------------------------
-// 3. Kubernetes (infra.ts)
+// 3. Kubernetes (scanTextForK8sRisks, Phase 22 - supersedes the old
+// k8sFindings in infra.ts, same conditions, per-line attribution)
 // ---------------------------------------------------------------------------
 
 const k8sRoot = new Map([
@@ -164,22 +166,23 @@ const k8sRoot = new Map([
 ]);
 check(
   "runAsUser 0 is a medium finding",
-  infraFindings(k8sRoot).some((f) => f.title === "Kubernetes container runs as root (UID 0)" && f.severity === "medium"),
+  scanTextForK8sRisks({ path: "k8s/deployment.yaml", content: k8sRoot.get("k8s/deployment.yaml") ?? "" }).some((f) => f.id.startsWith("k8s-run-as-root-") && f.severity === "medium"),
 );
 const k8sNonRoot = new Map([
   ["k8s/deployment.yaml", "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: myapp:1.2.3\n          securityContext:\n            runAsNonRoot: false\n"],
 ]);
 check(
   "runAsNonRoot false is a medium finding",
-  infraFindings(k8sNonRoot).some((f) => f.title === "Kubernetes container allows running as root" && f.severity === "medium"),
+  scanTextForK8sRisks({ path: "k8s/deployment.yaml", content: k8sNonRoot.get("k8s/deployment.yaml") ?? "" }).some((f) => f.id.startsWith("k8s-run-as-root-") && f.severity === "medium"),
 );
 const k8sClean = new Map([
-  ["k8s/deployment.yaml", "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: myapp:1.2.3\n          securityContext:\n            runAsUser: 1000\n            runAsNonRoot: true\n"],
+  ["k8s/deployment.yaml", "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: myapp:1.2.3\n          securityContext:\n            runAsUser: 1000\n            runAsNonRoot: true\n          resources:\n            limits:\n              cpu: 500m\n              memory: 512Mi\n            requests:\n              cpu: 250m\n              memory: 256Mi\n"],
 ]);
+const k8sCleanFindings = scanTextForK8sRisks({ path: "k8s/deployment.yaml", content: k8sClean.get("k8s/deployment.yaml") ?? "" });
 check(
   "runAsUser 1000 with runAsNonRoot true stays quiet",
-  infraFindings(k8sClean).length === 0,
-  infraFindings(k8sClean).map((f) => f.title).join("; "),
+  k8sCleanFindings.length === 0,
+  k8sCleanFindings.map((f) => f.title).join("; "),
 );
 
 // ---------------------------------------------------------------------------

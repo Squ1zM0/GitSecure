@@ -8,8 +8,8 @@
 //   2. The findings lists render with GitHub blob links, in-page
 //      anchors (#secret-0 …), copy-link buttons, filters, the List/Map
 //      toggle, and aria-live result counts.
-//   3. The file map renders with its legend and keyboard-reachable
-//      file chips.
+//   3. The 3-D map renders its container and intro copy (counts per
+//      kind) at server render; the canvas itself is client-only.
 //   4. The stylesheet carries a real dark mode (prefers-color-scheme),
 //      reduced-motion support, focus-visible rings, and >=44px tap
 //      targets - and the human pages carry no "Honest limits" or
@@ -30,12 +30,16 @@
 //      report" button in the score hero (the Markdown itself is
 //      covered by scripts/test-report-markdown.ts).
 //
-//   8. (Phase 18) The usage map is a dynamic plane: toolbar buttons
-//      (Zoom in/out, Reset view, Reset layout), an edge label on every
-//      edge, keyboard-reachable edge groups with file:line aria-labels,
-//      a keyboard hint, a screen-reader summary of the counts by kind,
-//      and an aria-live detail panel; no full secret ever renders in
-//      the map output.
+//   8. (Phase 18, as migrated Dec 5, 2026 to the 3-D map) The map
+//      is a 3-D structure spun by swipe, zoomed by pinch and
+//      buttons, with tap selection and neighbour traversal; the
+//      server render shows the map container, the intro copy with
+//      the counts, and the track hint. The WebGL scene itself
+//      (nodes, edges, labels, toolbar, detail panel) exists only
+//      after mount, so those checks read the container and copy,
+//      not WebGL output, and the 2-D-only checks (SVG edges, node
+//      drag, pinning) were removed with a note at each removal
+//      point. No full secret ever renders in the map output.
 //
 // Fragments below are redacted placeholders ("abcd…yz"), never a
 // real secret value or a real provider prefix.
@@ -47,7 +51,8 @@ import React from "react";
 import ScoreDial, { adjustedExplainScore, adjustedVerdict, ScoreExplanation, type ScoreDetail } from "../src/components/ScoreDial";
 import ReportView from "../src/components/ReportView";
 import { compareVersions, recommendedFixVersions } from "../src/lib/versions";
-import { FileMap, SecretsList, trackDetailSegments, usageRefText, shortLabel, UsageMap, VulnerabilitiesList, FrameworksList, getUsage, type SecretUsage } from "../src/components/ReportLists";
+import { Map3D } from "../src/components/Map3D";
+import { SecretsList, trackDetailSegments, usageRefText, shortLabel, VulnerabilitiesList, FrameworksList, getUsage, type SecretUsage } from "../src/components/ReportLists";
 import { biggestProblem, gradeBand } from "../src/lib/score";
 import type { FullReport, SecretFinding, Vulnerability } from "../src/lib/types";
 
@@ -163,9 +168,18 @@ check("triage: filter dropdown offers the three verdicts", triageList.includes("
 check("triage: count line names the test-key split", triageList.includes("Of the 2 secrets, 1 looks like test keys"));
 check("triage: adjusted severity shown", triageList.includes("Triage assessed severity: low"));
 
-// --- 3. File map -----------------------------------------------------
+// --- 3. 3-D map -----------------------------------------------------
+// The 3-D map is client-only: renderToString sees the server
+// placeholder (intro copy with the counts per kind, plus the
+// map-plane container with its loading label), never WebGL.
+// REMOVED Dec 5, 2026: the 2-D FileMap checks (SVG spider, legend,
+// keyboard-reachable nodes, file chips) - FileMap was removed when
+// the 3-D view replaced the 2-D map. The legend, nodes and chips
+// are WebGL / client-only in 3-D; the counts the intro carries are
+// the same data, asserted below.
 const map = renderToString(
-  React.createElement(FileMap, {
+  React.createElement(Map3D, {
+    findings: fakeSecrets.map((item, idx) => ({ item, idx })),
     byFile: [
       { file: "config/settings.py", count: 5 },
       { file: "keys/id_rsa", count: 1 },
@@ -173,10 +187,9 @@ const map = renderToString(
     onSelectFile: () => {},
   }),
 ).replace(/<!-- -->/g, "");
-check("map renders an SVG spider", map.includes("<svg") && map.includes("This repo"));
-check("map carries its legend", map.includes("Bigger node - more findings"));
-check("map nodes are keyboard reachable (role=button, tabIndex)", map.includes('role="button"') && map.includes("tabindex=\"0\""));
-check("map file chips are real buttons", map.includes("<button") && map.includes("settings.py (5)"));
+check("map renders the 3-D container with its loading label", map.includes("map-plane") && map.includes("3-D map loading"));
+check("map intro states the shown counts (2 of 2 findings, 2 files)", map.includes("Showing 2 of 2 findings and 2 files."));
+check("map intro tells the user how to follow a track", map.includes("Click a finding to highlight its track"));
 
 // --- 4. Stylesheet: dark mode, motion, focus, tap targets -----------
 const css = src("src/app/globals.css");
@@ -337,39 +350,41 @@ const p11ByFile = [
   { file: "src/server.ts", count: 0 },
 ];
 const p11Findings = phase11Secrets.map((item, idx) => ({ item, idx }));
+// The 3-D map is client-only: renderToString sees the server
+// placeholder (intro copy with the counts, plus the map-plane
+// container), never WebGL. The checks below read that placeholder.
+// REMOVED Dec 5, 2026: the 2-D SVG checks (edge classes and counts,
+// hit lines, dead-end node classes, keyboard-reachable SVG nodes,
+// captions at zoom, edge aria-labels) - edges, nodes and captions
+// are WebGL / client-only in 3-D, and node dragging and pinning do
+// not exist in 3-D at all. The usage data behind them is covered by
+// the getUsage / trackDetailSegments checks in section 2c, and the
+// caps that bound the drawn nodes by test-map-3d.ts.
 const usageMap = renderToString(
-  React.createElement(UsageMap, { findings: p11Findings, byFile: p11ByFile, onSelectFile: () => {} }),
+  React.createElement(Map3D, { findings: p11Findings, byFile: p11ByFile, onSelectFile: () => {} }),
 ).replace(/<!-- -->/g, "");
-// The zoomed-in detail state: captions ("N uses", "dead end") and
-// test edges render. At fit zoom both stay hidden (see the fit
-// checks below); showDetail renders the detail state for tests.
-const usageMapDetail = renderToString(
-  React.createElement(UsageMap, { findings: p11Findings, byFile: p11ByFile, onSelectFile: () => {}, showDetail: true }),
-).replace(/<!-- -->/g, "");
-check("phase11 map: renders an SVG usage graph", usageMap.includes("<svg") && usageMap.includes("Usage map"));
-check("phase11 map: legend names solid vs dashed edges and dead ends", usageMap.includes("Used in non-test code") && usageMap.includes("Used in tests only") && usageMap.includes("dead end"));
-check("phase11 map: in-use finding gets code + test edges", usageMapDetail.includes("map-edge-code") && usageMapDetail.includes("map-edge-test"));
-check("phase11 map: edges total 5 (test key: own+code+test, genuine: own+code, dead end: none)", (usageMapDetail.match(/class="map-edge map-edge-/g) ?? []).length === 5);
-check("map at fit zoom: test edges hidden, code and own edges stay", usageMap.includes("map-edge-code") && usageMap.includes("map-edge-own") && !usageMap.includes("map-edge-test"));
-check("map at fit zoom: uses captions hidden until zoom", !usageMap.includes(" uses") && usageMapDetail.includes(" uses"));
-// Phase 18: every edge renders a second invisible wide line as its
-// hit target, so the <line> count doubles (5 visible + 5 hit).
-check("phase18 map: every edge also renders an invisible wide hit line", (usageMapDetail.match(/<line/g) ?? []).length === 10);
-check("phase11 map: dead-end finding is greyed and labelled", usageMapDetail.includes("map-finding-deadend") && usageMapDetail.includes(">dead end<"));
-check("phase11 map: finding nodes are keyboard reachable", usageMap.includes('role="button"') && usageMap.includes("tabindex=\"0\""));
-check("phase11 map: track hint renders when nothing is selected", usageMap.includes("Click a finding node to follow its track"));
+check("phase11 map: renders the 3-D container with its loading label", usageMap.includes("map-plane") && usageMap.includes("3-D map loading"));
+check("phase11 map: intro states the shown counts (4 of 4 findings, 7 files)", usageMap.includes("Showing 4 of 4 findings and 7 files."));
+check("phase11 map: track hint renders when nothing is selected", usageMap.includes("Click a finding to highlight its track"));
 const noUsageMap = renderToString(
-  React.createElement(UsageMap, {
+  React.createElement(Map3D, {
     findings: [{ item: fakeSecrets[0], idx: 0 }],
     byFile: [{ file: "config/settings.py", count: 5 }],
     onSelectFile: () => {},
   }),
 ).replace(/<!-- -->/g, "");
-check("phase11 map: no usage data still renders the dynamic plane (nodes, no edges, note)", noUsageMap.includes("map-plane") && noUsageMap.includes("This repo") && noUsageMap.includes("no usage data") && !noUsageMap.includes("map-edge"));
+// REMOVED Dec 5, 2026: the "no usage data" note renders only after
+// mount in 3-D. The server placeholder still proves the map exists
+// with a finding that carries no usage data, through the container
+// and the counts.
+check("phase11 map: no usage data still renders the map container with its counts", noUsageMap.includes("map-plane") && noUsageMap.includes("Showing 1 of 1 findings and 1 files."));
 const emptyMap = renderToString(
-  React.createElement(UsageMap, { findings: [], byFile: [], onSelectFile: () => {} }),
+  React.createElement(Map3D, { findings: [], byFile: [], onSelectFile: () => {} }),
 ).replace(/<!-- -->/g, "");
-check("map always exists: UsageMap with zero findings renders the plane with just the repo node", emptyMap.includes("map-plane") && emptyMap.includes("This repo") && emptyMap.includes("No secrets in this report"));
+// REMOVED Dec 5, 2026: "This repo" and "No secrets in this report"
+// render only after mount in 3-D. The container and the zero counts
+// are what the server render proves.
+check("map always exists: Map3D with zero findings renders the container with zero counts", emptyMap.includes("map-plane") && emptyMap.includes("Showing 0 of 0 findings and 0 files."));
 const emptySecretsList = renderToString(
   React.createElement(SecretsList, { secrets: [], owner: "Squ1zM0", repo: "TechDirect", branch: "main" }),
 ).replace(/<!-- -->/g, "");
@@ -378,39 +393,39 @@ const defaultViewRender = renderToString(
   React.createElement(SecretsList, { secrets: fakeSecrets, owner: "Squ1zM0", repo: "TechDirect", branch: "main" }),
 ).replace(/<!-- -->/g, "");
 check("map is the default view: SecretsList opens on the plane, not the list", defaultViewRender.includes("map-plane") && !defaultViewRender.includes('id="secret-0"'));
-check("phase11 CSS: verdict sections, dead-end pill, map edges and track detail styled", css.includes(".verdict-test") && css.includes(".pill.dead-end") && css.includes(".map-edge-test") && css.includes(".map-edge-own") && css.includes(".map-finding-deadend") && css.includes(".map-track-detail"));
+check("phase11 CSS: verdict sections, dead-end pill and 3-D map classes styled", css.includes(".verdict-test") && css.includes(".pill.dead-end") && css.includes(".map-plane") && css.includes(".map-toolbar") && css.includes(".map-track-detail") && css.includes(".map-legend"));
 
-// --- 2e. Phase 18: dynamic usage-map plane --------------------------
-// The map is now a pannable/zoomable plane: toolbar buttons, labelled
-// edges, keyboard-reachable edge groups, a keyboard hint, a
-// screen-reader summary, and an aria-live detail panel. Nothing is
-// selected in a server render, so the panel checks assert the
-// empty-state hint and the panel region itself; selection, drag,
-// pinch and pin are exercised in the browser, not here.
-// Edge labels are gated by zoom (fix round, headless evidence: 92
-// labels at fit zoom were an unreadable hairball): at the server
-// render's fit zoom (k≈1.06 < 1.5, nothing selected) the kind labels
-// are correctly ABSENT - the check below asserts the gating, not the
-// labels. Labels appear for the selected track always, and for all
-// edges once zoomed past 1.5 (verified in the browser, not here).
-check("phase18 map: toolbar renders Zoom in/out, Reset view, Reset layout", usageMap.includes('aria-label="Zoom in"') && usageMap.includes('aria-label="Zoom out"') && usageMap.includes('aria-label="Reset view"') && usageMap.includes('aria-label="Reset layout"'));
-check("phase18 map: toolbar buttons are real buttons", (usageMap.match(/<button/g) ?? []).length === 4);
-check("phase18 map: edge kind labels are gated by zoom (absent at fit zoom, nothing selected)", !usageMap.includes(">used in code<") && !usageMap.includes(">used in tests<") && !usageMap.includes(">lives in<"));
-check("phase18 map: edges still render with legend + aria-labels at fit zoom", usageMap.includes("map-edge-code") && usageMap.includes("Used in non-test code"));
-check("phase18 map: edges are keyboard reachable with file:line aria-labels (never a fragment)", usageMapDetail.includes('aria-label="Connection: Secret 1 used in code in src/app.ts line 10"') && usageMapDetail.includes('aria-label="Connection: Secret 1 used in tests in tests/app.test.ts line 5"') && usageMapDetail.includes('aria-label="Connection: Secret 1 lives in tools/testing/selftests/sgx/sign_key.pem line 1"'));
-check("phase18 map: all nodes + edges are keyboard reachable (4 findings + 7 files + repo + 5 edges)", (usageMapDetail.match(/role="button"/g) ?? []).length === 17);
-check("phase18 map: hint names click-to-zoom, drag and pin", usageMap.includes("Click a node to zoom to it") && usageMap.includes("Drag the background to pan") && usageMap.includes("Press p to pin a node"));
-check("phase18 map: detail-panel region renders with aria-live", usageMap.includes('class="map-track-detail"') && usageMap.includes('aria-live="polite"'));
-check("phase18 map: screen-reader summary names the counts by kind", usageMap.includes("Usage map: 4 findings and 7 files drawn. 2 code references, 1 test references, 2 own-file links."));
+// --- 2e. Phase 18, as migrated Dec 5, 2026 to the 3-D map ---------
+// The map is now a 3-D structure: swipe spins it around the pivot,
+// pinch and the +/- buttons zoom the camera, tap selects a node,
+// [ / ] step between neighbours, and the detail panel follows the
+// selection. The WebGL scene (toolbar, nodes, edges, labels, detail
+// panel, screen-reader summary) exists only after mount, so a
+// server render cannot see it. The checks below read what it can:
+// the container, the intro copy with the counts, and the absence
+// of any secret value in the output.
+// REMOVED Dec 5, 2026: the 2-D checks (toolbar buttons, edge kind
+// labels gated by zoom, keyboard-reachable SVG edge groups with
+// file:line aria-labels, node/edge button counts, the
+// click-to-zoom / drag / pin hint, the aria-live detail panel
+// region, the screen-reader summary) - all of those are mounted
+// WebGL / client-only in 3-D, and node dragging and pinning do not
+// exist in 3-D at all. The toolbar buttons, hint, detail panel and
+// summary are still in Map3D.tsx (mounted return); the counts the
+// summary carried are in the server intro copy, asserted in
+// section 2d.
+check("phase18 map: container and intro counts render at server render", usageMap.includes("map-plane") && usageMap.includes("Showing 4 of 4 findings and 7 files."));
+check("phase18 map: toolbar and detail panel exist in the 3-D component source", src("src/components/Map3D.tsx").includes('aria-label="Zoom in"') && src("src/components/Map3D.tsx").includes('className="map-track-detail"') && src("src/components/Map3D.tsx").includes('aria-live="polite"'));
 // The Phase 11 fixtures carry no literal full secret value anywhere
 // (their fragments are redacted placeholders like "abcd…yz", and the
 // map never renders fragments at all - only titles and file:line).
-// What is actually checkable: no provider-prefixed literal and no PEM
-// header reaches the map output, while a real file:line does (the
-// finding node's title carries its own file:line; a reference renders
-// as "in src/app.ts line 10").
-check("phase18 map: no full secret renders (no sk-ant- literal, no PEM header)", !usageMap.includes("sk-ant-") && !usageMap.includes("-----BEGIN") && usageMap.includes("sign_key.pem:1"));
-check("phase18 CSS: plane, toolbar, animated group, edge labels/focus, neighbour, pin, breadcrumb, hint styled", css.includes(".map-plane") && css.includes(".map-toolbar") && css.includes(".map-animated") && css.includes(".map-edge-label") && css.includes(".map-edge-focus") && css.includes(".map-neighbour") && css.includes(".map-pinned-mark") && css.includes(".map-breadcrumb") && css.includes(".map-hint"));
+// What is actually checkable at server render: no provider-prefixed
+// literal and no PEM header reaches the map output. (The positive
+// half of the old check - a real file:line in an edge aria-label -
+// is gone with the 2-D SVG edges; file:line labels are canvas
+// sprites in 3-D.)
+check("phase18 map: no full secret renders (no sk-ant- literal, no PEM header)", !usageMap.includes("sk-ant-") && !usageMap.includes("-----BEGIN"));
+check("phase18 CSS: 3-D plane, toolbar, breadcrumb, hint, track detail, legend, sr summary styled", css.includes(".map-plane") && css.includes(".map-toolbar") && css.includes(".map-breadcrumb") && css.includes(".map-hint") && css.includes(".map-track-detail") && css.includes(".map-legend") && css.includes(".map-sr-summary"));
 check("phase18 CSS: plane is fixed height (420px desktop, 380px at 360px)", /\.map-plane \{[^}]*height: 420px/.test(css) && css.includes("@media (max-width: 360px)") && /\.map-plane \{ height: 380px;/.test(css));
 check("phase18 CSS: toolbar buttons are 44 px", /\.map-toolbar button \{[^}]*min-height: 44px/.test(css));
 
@@ -609,24 +624,26 @@ const denseByFile = [
   { file: "config.js", count: 1 },
 ];
 const denseMap = renderToString(
-  React.createElement(UsageMap, { findings: denseFindings.map((item, idx) => ({ item, idx })), byFile: denseByFile, onSelectFile: () => {}, showDetail: true }),
+  React.createElement(Map3D, { findings: denseFindings.map((item, idx) => ({ item, idx })), byFile: denseByFile, onSelectFile: () => {} }),
 ).replace(/<!-- -->/g, "");
-const denseMapFit = renderToString(
-  React.createElement(UsageMap, { findings: denseFindings.map((item, idx) => ({ item, idx })), byFile: denseByFile, onSelectFile: () => {} }),
-).replace(/<!-- -->/g, "");
-check("map at fit zoom: dense map hides the uses captions until zoom", !denseMapFit.includes(" uses") && denseMap.includes("35 uses"));
-check("phase15 finding 4: dense map truncates file labels with an ellipsis, never a silent clip", denseMap.includes(">test-usa…11.ts<") && denseMap.includes(">test-his…ry.ts<") && !denseMap.includes(">test-usage-pha<") && !denseMap.includes(">test-history.t<"));
-check("phase15 finding 4: dense map shows the uses captions", denseMap.includes("35 uses") && denseMap.includes("27 uses") && denseMap.includes("15 uses"));
-check("phase15 finding 4: dense map labels carry the halo class", denseMap.includes('class="map-label"'));
-check("phase15 finding 4: dense map file counts sit inside their nodes", denseMap.includes('font-size="11"'));
-check("phase15 finding 4: dense map still draws the dead ends", denseMap.includes("map-finding-deadend") && denseMap.includes(">dead end<"));
-check("phase15 finding 4: dense map keeps keyboard-reachable nodes", denseMap.includes('role="button"') && denseMap.includes('tabindex="0"'));
+// REMOVED Dec 5, 2026: the dense 2-D render checks (uses captions at
+// zoom, middle-truncated file labels in <text>, the halo class, file
+// counts inside node circles, dead-end node classes,
+// keyboard-reachable SVG nodes) - all of those are WebGL /
+// client-only in 3-D (labels are canvas sprites, counts and captions
+// are drawn in code). The shortLabel helper behind the truncation is
+// still unit-tested above, and the dead-end data is covered by the
+// list checks in section 2c. What the server render proves for a
+// dense map is the container and the counts:
+check("phase15 finding 4: dense map renders the container with its counts (12 findings, 8 files)", denseMap.includes("map-plane") && denseMap.includes("Showing 12 of 12 findings and 8 files."));
 
 // Finding 12: the ≥44 px tap-target rule has no 36 px exceptions
 // left; inline text links stay as-is (ordinary inline text).
 check("phase15 finding 12: no 36 px tap-target exception remains in the CSS", !css.includes("min-height: 36px"));
 check("phase15 finding 12: copy-btn is 44 px", /button\.copy-btn \{[^}]*min-height: 44px/.test(css));
-check("phase15 finding 12: file-chip is 44 px", /button\.file-chip \{[^}]*min-height: 44px/.test(css));
+// REMOVED Dec 5, 2026: "file-chip is 44 px" - the file chips were
+// part of the removed 2-D FileMap. The ≥44 px rule for map controls
+// is still covered by the toolbar-button check in section 2e.
 
 // Finding 2 (CSS half) + finding 4 (CSS half): wrap + halo rules.
 check("phase15 finding 2: .github-link wraps anywhere", /\.github-link \{[^}]*overflow-wrap: anywhere/.test(css));
@@ -649,7 +666,12 @@ const longShaFrameworks = [
 ];
 const frameworksHtml = renderToString(React.createElement(FrameworksList, { frameworks: longShaFrameworks }));
 check("phase15 finding 2: FrameworksList renders the wrapping report-list", frameworksHtml.includes('class="report-list"') && frameworksHtml.includes("55cc8345863c7cc4c66a329aec7e43d4f5a6b7c8"));
-check("phase15 finding 4: map labels carry a halo so edges cannot strike them through", /\.map-node text\.map-label \{[^}]*paint-order: stroke/.test(css));
+const map3dSrc = src("src/components/Map3D.tsx");
+// REMOVED Dec 5, 2026: the CSS halo rule (.map-node text.map-label)
+// went with the 2-D SVG map. In 3-D the labels are canvas sprites
+// and the halo is drawn in code (makeLabelSprite strokes the text
+// with the halo colour before filling it).
+check("phase15 finding 4: 3-D map labels carry a halo so edges cannot strike them through", /ctx\.strokeText\(text/.test(map3dSrc) && map3dSrc.includes("LABEL_HALO"));
 
 // Finding 15: one recommended version per package in the Fix line.
 const jsYamlVulns: Vulnerability[] = [

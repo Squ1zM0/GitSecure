@@ -85,8 +85,12 @@ import { detectInfraFrameworks, infraFindings, isFirstPartyAction, parseWorkflow
 import { isSkippablePath } from "./paths";
 import { computeScore, plainSummary } from "./score";
 import { envFileFinding, scanTextForSecrets, type ScannedFile } from "./secrets";
-import { scanTextForCodeRisks } from "./code-risks";
+import { scanTextForCodeRisks, scanRepoWebConfig } from "./code-risks";
 import { scanTextForCiRisks } from "./ci-risks";
+import { scanTextForIacRisks, scanTextForK8sRisks } from "./iac-risks";
+import { scanSupplyRisks } from "./supply-risks";
+import { scanRepoHygiene } from "./hygiene";
+import { scanTextForWorkflowRisks } from "./workflow-risks";
 import { fingerprintFrameworks, parseCargoLock, parseCargoToml, parseComposerJson, parseComposerLock, parseCsproj, parseGemfile, parseGemfileLock, parseGoMod, parseGradle, parsePackagesConfig, parsePackageJson, parsePackageLock, parsePoetryLock, parsePomXml, parsePubspecLock, parsePubspecYaml, parsePyprojectToml, parseRequirements, parseYamlLock, viteFindings } from "./frameworks";
 import { collectPublicKeyIdentities, ensureTriage, triageFindings } from "./triage";
 import { computeUsageForFindings } from "./usage";
@@ -548,6 +552,17 @@ export function retainHeadFile(path: string): boolean {
   // never see them). Content is budget-gated like any other retained
   // file; only the path is read by the checks.
   if (/\.(pem|key|sql|bak|orig|swp|sqlite|db)$/.test(path) || /\.tfstate(\.|$)/.test(path) || path.includes("/.terraform/") || path.startsWith(".terraform/")) return true;
+  // Phase 22: the supply-chain checks need .gitmodules (submodules),
+  // and the hygiene / web-config checks need their config files:
+  // hosting headers and server configs, pre-commit secret scanning
+  // configs, and the sensitive files the .gitignore-gaps check looks
+  // for. Only the path is read by most of them; content is
+  // budget-gated like any other retained file.
+  if (base === ".gitmodules") return true;
+  if ([".gitleaks.toml", ".secrets.baseline", ".secretsentinelignore", ".pre-commit-config.yaml", "_headers", "netlify.toml", "nginx.conf", ".htaccess", "httpd.conf", "apache2.conf"].includes(base)) return true;
+  if (/secretlint/.test(base) && /\.(json|js|yml|yaml)$/.test(base)) return true;
+  if (/\.conf$/.test(path) && /nginx/i.test(path)) return true;
+  if (base === "id_rsa" || /\.(p12)$/.test(path) || /^credentials.*\.json$/.test(base) || /^\.env(\..+)?$/.test(base)) return true;
   return false;
 }
 
@@ -765,8 +780,9 @@ export async function streamHeadFilesPerFile(
 export function buildPosture(files: Map<string, string>): PostureIssue[] {
   const posture: PostureIssue[] = [];
   const paths = new Set(files.keys());
-  const has = (p: string) => [...paths].some((x) => x === p || x.endsWith(`/${p}`));
-  if (!has("SECURITY.md")) posture.push({ id: "no-security-md", title: "No SECURITY.md", severity: "low", detail: "There is no SECURITY.md telling people how to report a vulnerability.", fix: "Add a SECURITY.md with a contact address and a response timeframe." });
+  // No SECURITY.md is flagged by scanRepoHygiene below (it reuses
+  // the no-security-md id); the old inline check here is removed so
+  // the finding is produced in exactly one place.
   if (![...paths].some((p) => p.includes("dependabot"))) posture.push({ id: "no-dependabot", title: "No Dependabot config", severity: "low", detail: "No .github/dependabot.yml was found, so dependency updates are not automated.", fix: "Add .github/dependabot.yml to get automated security update pull requests." });
   const gitignore = files.get(".gitignore") ?? [...files.entries()].find(([p]) => p.endsWith("/.gitignore"))?.[1];
   if (!gitignore) {
@@ -957,6 +973,18 @@ export function buildPosture(files: Map<string, string>): PostureIssue[] {
       ...(v.category ? { category: v.category } : {}),
     });
   }
+  // Phase 22: IaC (Terraform) and Kubernetes findings, one per file.
+  // The old infra.ts k8sFindings is removed; scanTextForK8sRisks
+  // supersedes it with per-line attribution and more rules.
+  for (const [path, content] of files) {
+    for (const v of scanTextForIacRisks({ path, content })) posture.push(v);
+    for (const v of scanTextForK8sRisks({ path, content })) posture.push(v);
+  }
+  // Phase 22: repo hygiene (.gitignore gaps, SECURITY.md, pre-commit
+  // secret scanning) and web config (CSP, HSTS, and the per-config
+  // checks in scanRepoWebConfig). Both are repo-level, run once here.
+  posture.push(...scanRepoHygiene(files));
+  posture.push(...scanRepoWebConfig(files));
   return posture;
 }
 
@@ -1042,6 +1070,9 @@ export async function scanHead(
   const headCodeRisks: PostureIssue[] = [];
   // Phase 20: CI configs are scanned the same way, in the same pass.
   const headCiRisks: PostureIssue[] = [];
+  // Phase 22: GitHub Actions workflow risks (cache poisoning,
+  // permissions) are scanned the same way, in the same pass.
+  const headWorkflowRisks: PostureIssue[] = [];
   const files = new Map<string, string>();
   let retainedBytes = 0;
   let retainedIncomplete = false;
@@ -1072,6 +1103,7 @@ export async function scanHead(
     headSecrets.push(...scanTextForSecrets({ path, content, commit: "HEAD" }));
     headCodeRisks.push(...scanTextForCodeRisks({ path, content }));
     headCiRisks.push(...scanTextForCiRisks({ path, content }));
+    headWorkflowRisks.push(...scanTextForWorkflowRisks({ path, content }));
     // Keep the content only for files under 1 MB: triage needs the
     // file text for its content/crypto signals, and a multi-MB file
     // with one finding must not defeat the streaming path's bounded
@@ -1316,7 +1348,14 @@ export async function scanHead(
     secrets: headSecrets,
     frameworks,
     dependencies: dedupedDeps,
-    posture: [...buildPosture(files), ...headCodeRisks, ...headCiRisks],
+    // Phase 22: workflow risks ride the same per-file pass as the
+    // code and CI risks, and supply-chain risks (typosquatting,
+    // lockfile drift, git deps, submodules) run once on the retained
+    // files with the deduped dependency list. The install-script rule
+    // needs a previous lockfile to know what is newly added, so
+    // prevLockContent is null until that plumbing exists; the rule
+    // stays dormant rather than noisy.
+    posture: [...buildPosture(files), ...headCodeRisks, ...headCiRisks, ...headWorkflowRisks, ...scanSupplyRisks(files, dedupedDeps, null)],
     unpinnedCount,
     // Phase 15 (worker D): optimistic "git" - the git history path
     // is bounded while it runs, and the chunked driver flips the
