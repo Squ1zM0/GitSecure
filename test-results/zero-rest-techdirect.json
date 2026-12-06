@@ -4,17 +4,17 @@
   "owner": "Squ1zM0",
   "branch": "main",
   "commit": "fd35814ad7d9553723bdb21e82b4e714f200e0d5",
-  "score": 63,
+  "score": 66,
   "grade": "C",
   "scoreDetail": {
-    "score": 63,
+    "score": 66,
     "grade": "C",
     "secretsDeduction": 0,
     "secretsFullWeight": 0,
     "secretsHalfWeight": 0,
     "secretsExcluded": 0,
-    "wouldBeScore": 63,
-    "vulnDeduction": 11,
+    "wouldBeScore": 66,
+    "vulnDeduction": 8,
     "postureDeduction": 26,
     "unpinnedDeduction": 0
   },
@@ -29,12 +29,11 @@
     "historyCommitsScanned": 62
   },
   "summary": "Scan complete. No leaked secrets were found in the files scanned; 4 known vulnerabilities in dependencies; 6 security hygiene issues to fix. The full detail is in this report - no sign-in needed.",
-  "scannedAt": "2026-12-06T12:58:15.532Z",
+  "scannedAt": "2026-12-06T13:41:19.003Z",
   "historyDepth": "Full history, newest first.",
   "limits": [
     "Scanned all 2802 files in the tree (binary, dist, node_modules and .next skipped - generated/vendored paths, not source files).",
     "History checked: 62 commits, newest first (git protocol - no git binary, no REST quota).",
-    "Full advisory detail (a plain summary, a severity score, and the version that fixes it) fetched for 3 of 4 listed advisories; 1 listed with advisory ID only.",
     "Public repos only. No secret is ever stored after the scan finishes, logged, or shown in full."
   ],
   "secrets": [],
@@ -72,11 +71,11 @@
       "packageName": "js-yaml",
       "ecosystem": "npm",
       "installedVersion": "4.1.1",
-      "fixedVersion": null,
-      "severity": "medium",
-      "summary": "A known vulnerability (GHSA-52cp-r559-cp3m) affects this package version. Full detail was not fetched for this advisory - see osv.dev/vulnerability/GHSA-52cp-r559-cp3m.",
-      "plainEnglish": "js-yaml 4.1.1 has a known security flaw (GHSA-52cp-r559-cp3m). No fixed version was listed in the detail fetched - check the advisory before upgrading.",
-      "upgrade": "Check advisory GHSA-52cp-r559-cp3m for js-yaml and upgrade to a patched version."
+      "fixedVersion": "3.15.0",
+      "severity": "low",
+      "summary": "js-yaml: YAML merge-key chains can force quadratic CPU consumption",
+      "plainEnglish": "js-yaml: YAML merge-key chains can force quadratic CPU consumption. This affects js-yaml 4.1.1. Upgrade to 3.15.0 or later to fix it.",
+      "upgrade": "Upgrade js-yaml to 3.15.0 or later."
     },
     {
       "id": "GHSA-5p4m-2wfm-xmqj",

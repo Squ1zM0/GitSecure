@@ -462,14 +462,29 @@ details.group[open ] .group-body { animation: group-in 180ms ease; }
  * through the canvas. */
 .map-plane { height: 540px; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; background: #17222b; overscroll-behavior: contain; }
 .map-plane canvas { display: block; width: 100%; height: 100%; touch-action: none; }
-/* Full screen (Dec 6, 2026): native :fullscreen fills the screen
- * on desktop, Android and iPad. The fallback class is the iPhone
- * path - iPhone Safari has no element Full Screen API, so the
- * plane pins fixed over the whole viewport at 100dvh with the
- * page scroll locked behind it (locked in Map3D.tsx). Both keep
- * the solid #17222b background and the same canvas. */
-.map-plane:fullscreen { height: 100%; width: 100%; border: none; border-radius: 0; }
-.map-plane.map-fullscreen-fallback { position: fixed; inset: 0; z-index: 1000; height: 100dvh; width: 100vw; border: none; border-radius: 0; }
+/* Full screen (Dec 6, 2026, reworked the same day to the vocal
+ * booth pattern): the full screen element is the map CONTAINER,
+ * the outer div holding the whole map, the way the booth
+ * fullscreens its viewer card. Native :fullscreen fills the
+ * screen on desktop, Android and iPad. The fallback class is
+ * the iPhone path - iPhone Safari has no element Full Screen
+ * API, so the container pins fixed over the whole viewport at
+ * 100dvh with the page scroll locked behind it (body.map-fs-lock,
+ * toggled in Map3D.tsx). In full screen the clean class hides
+ * every chrome element (marked map-clean-hide in Map3D.tsx:
+ * intro, caps, legend, toolbars, hint, breadcrumb, track
+ * detail), so the map plane is the only thing on screen and
+ * flexes to fill the container. Both modes keep the solid
+ * #17222b background and the same canvas. */
+.map-container:fullscreen, .map-container:-webkit-full-screen { display: flex; flex-direction: column; width: 100%; height: 100%; background: #17222b; }
+.map-container.map-fullscreen-fallback { position: fixed; inset: 0; z-index: 2147483000; display: flex; flex-direction: column; width: 100%; height: 100dvh; background: #17222b; overflow: hidden; }
+.map-container.map-fullscreen-clean > .map-clean-hide { display: none; }
+/* The track detail keeps its plain className in Map3D.tsx because
+ * test-ui-phase7 asserts that exact string; hide it by name here
+ * instead of by the generic clean-hide marker. */
+.map-container.map-fullscreen-clean .map-track-detail { display: none; }
+.map-container.map-fullscreen-clean .map-plane { flex: 1 1 auto; min-height: 0; height: auto; border: none; border-radius: 0; }
+body.map-fs-lock { overflow: hidden; }
 /* Low-key full screen button: a 44 px tap target (the project's
  * own tap-target rule) with a 16 px icon, translucent dark on the
  * #17222b plane, quiet at rest (opacity 0.55) and full strength

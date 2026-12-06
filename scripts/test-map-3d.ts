@@ -422,7 +422,11 @@ check("camera: a hold-menu hook is documented where controls would be disabled",
 check("camera: the fit radius is measured from the orbit target, not the node-mean centroid", map3dSrc.includes("Math.hypot(p.x - pivot.x, p.y - pivot.y, p.z - pivot.z)"));
 check("camera: the parked polar cap restores on deselect", map3dSrc.includes("MAP3D_CAMERA_MAX_POLAR_ANGLE_PARKED") && map3dSrc.includes("MAP3D_CAMERA_MAX_POLAR_ANGLE"));
 
-// --- 14. Scroll trap and full screen (Dec 6, 2026, Freddy) ---
+// --- 14. Scroll trap and full screen (Dec 6, 2026, Freddy;
+// full screen reworked the same day to the vocal booth pattern:
+// the full screen element is the map CONTAINER, the outer div
+// holding the whole map, the way the booth fullscreens its
+// viewer card - never the plane alone) ---
 // A swipe inside the plane must never move the page, and the
 // plane carries a low-key full screen button that Esc exits.
 // iPhone Safari has no element Full Screen API (requestFullscreen
@@ -468,16 +472,40 @@ check(
 );
 check(
   "fullscreen: a rejected native request falls back to the CSS full screen instead of doing nothing",
-  map3dSrc.includes(".catch(() => setFallbackFullscreen(true))"),
+  map3dSrc.includes(".catch(() => enterFallbackFullscreen())"),
 );
 check(
-  "fullscreen: the fallback is a fixed full-viewport plane at 100dvh with the page scroll locked",
-  globalsCss.includes(".map-plane.map-fullscreen-fallback { position: fixed; inset: 0; z-index: 1000; height: 100dvh; width: 100vw;") &&
-    map3dSrc.includes('document.body.style.overflow = "hidden"'),
+  "fullscreen: the full screen element is the map container, never the plane alone",
+  map3dSrc.includes("const containerRef = useRef<HTMLDivElement | null>(null);") &&
+    map3dSrc.includes("ref={containerRef}") &&
+    map3dSrc.includes("const el = containerRef.current;") &&
+    !map3dSrc.includes("map-fullscreen-fallback\" : \"map-plane\"") &&
+    !map3dSrc.includes('className={fallbackFullscreen ? "map-plane map-fullscreen-fallback" : "map-plane"}'),
 );
 check(
-  "fullscreen: native :fullscreen fills the screen in CSS too",
-  globalsCss.includes(".map-plane:fullscreen { height: 100%; width: 100%; border: none; border-radius: 0; }"),
+  "fullscreen: in full screen the container takes the clean class, which hides every chrome element and lets the plane flex to fill it",
+  map3dSrc.includes('"map-container map-fullscreen-clean"') &&
+    map3dSrc.includes("map-clean-hide") &&
+    globalsCss.includes(".map-container.map-fullscreen-clean > .map-clean-hide { display: none; }") &&
+    globalsCss.includes(".map-container.map-fullscreen-clean .map-track-detail { display: none; }") &&
+    globalsCss.includes(".map-container.map-fullscreen-clean .map-plane { flex: 1 1 auto; min-height: 0; height: auto; border: none; border-radius: 0; }"),
+);
+check(
+  "fullscreen: the fallback is a fixed full-viewport container at 100dvh with the page scroll locked by a body class (booth pattern)",
+  globalsCss.includes(".map-container.map-fullscreen-fallback { position: fixed; inset: 0; z-index: 2147483000; display: flex; flex-direction: column; width: 100%; height: 100dvh; background: #17222b; overflow: hidden; }") &&
+    globalsCss.includes("body.map-fs-lock { overflow: hidden; }") &&
+    map3dSrc.includes('document.body.classList.add("map-fs-lock")') &&
+    map3dSrc.includes('document.body.classList.remove("map-fs-lock")'),
+);
+check(
+  "fullscreen: native :fullscreen fills the screen in CSS too, on the container",
+  globalsCss.includes(".map-container:fullscreen, .map-container:-webkit-full-screen { display: flex; flex-direction: column; width: 100%; height: 100%; background: #17222b; }"),
+);
+check(
+  "fullscreen: the booth 450 ms safety net - no fullscreenchange after a native request falls back to the overlay",
+  map3dSrc.includes("enteringRef") &&
+    map3dSrc.includes("}, 450);") &&
+    map3dSrc.includes("if (enteringRef.current && !document.fullscreenElement"),
 );
 check(
   "fullscreen: Esc exits full screen before deselecting, and the fallback listens for Esc at the document level",
@@ -488,7 +516,7 @@ check(
 check(
   "fullscreen: native fullscreenchange keeps the button label in sync when Esc exits native full screen",
   map3dSrc.includes('document.addEventListener("fullscreenchange", onChange)') &&
-    map3dSrc.includes("document.fullscreenElement === planeRef.current"),
+    map3dSrc.includes("document.fullscreenElement === containerRef.current"),
 );
 check(
   "fullscreen: the button is low-key (translucent dark, quiet at rest) with a 44 px tap target",

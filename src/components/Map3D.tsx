@@ -38,17 +38,28 @@
 // phase, after OrbitControls has already read the gesture off
 // the canvas, so trapping the page scroll never eats the orbit.
 //
-// FULL SCREEN (Dec 6, 2026, Freddy): a low-key button in the
-// top-right corner of the plane toggles full screen, and Esc
-// exits it. Native element full screen is used where it exists
-// (desktop, Android, iPad); iPhone Safari has no element Full
-// Screen API at all (requestFullscreen does not exist on a div,
+// FULL SCREEN (Dec 6, 2026, Freddy; reworked the same day to the
+// vocal booth pattern): the full screen element is the map
+// CONTAINER, the outer div holding the whole map, exactly the
+// way the booth fullscreens its viewer card, not the canvas
+// alone. A low-key button in the top-right corner of the plane
+// toggles it, and Esc exits it. In full screen the container
+// takes the booth's fs-clean class, which hides the intro copy,
+// legend, toolbars, hint, breadcrumb and track detail, so the
+// map plane is the only thing on screen and flexes to fill the
+// container; the button stays visible in the plane to exit.
+// Native element full screen is used where it exists (desktop,
+// Android, iPad); iPhone Safari has no element Full Screen API
+// at all (requestFullscreen does not exist on a div,
 // document.fullscreenEnabled is false, video only), so there
-// the button falls back to a CSS full screen: the plane pins
-// fixed over the whole viewport at 100dvh with the page scroll
-// locked behind it, and the same button or Esc exits it. A
-// native-only button would be a silent no-op on the phone he
-// checks the map on, so the fallback is the point, not a nicety.
+// the button falls back to the booth's fixed-overlay class on
+// the container (position fixed, inset 0, 100dvh, page scroll
+// locked), and the same button or Esc exits it. A native-only
+// button would be a silent no-op on the phone he checks the map
+// on, so the fallback is the point, not a nicety. The booth's
+// 450 ms safety net is copied too: if no fullscreenchange
+// arrives after a native request, the fallback takes over, so
+// the button always does something visible.
 //
 // Dropped in 3-D, with the reason (see the design doc): node
 // dragging and pinning. In 3-D the node positions ARE the layout;
@@ -372,6 +383,13 @@ export function Map3D({
   const isFullscreen = nativeFullscreen || fallbackFullscreen;
 
   const planeRef = useRef<HTMLDivElement | null>(null);
+  // The full screen element: the map container, the outer div
+  // holding the whole map (booth viewer-card pattern), never the
+  // plane alone.
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  // A native request is in flight (booth's 450 ms safety net):
+  // if no fullscreenchange arrives, the fallback takes over.
+  const enteringRef = useRef(false);
   const sceneRef = useRef<SceneHandle | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   // Last camera pose, kept across scene rebuilds (theme change,
@@ -441,10 +459,12 @@ export function Map3D({
   }, [mounted]);
   // Native full screen state: the browser fires fullscreenchange
   // when Esc exits native full screen, so the button label follows
-  // without the component having to catch that Esc itself.
+  // without the component having to catch that Esc itself. The
+  // fullscreen element is the container, not the plane.
   useEffect(() => {
     const onChange = () => {
-      setNativeFullscreen(document.fullscreenElement === planeRef.current);
+      enteringRef.current = false;
+      setNativeFullscreen(document.fullscreenElement === containerRef.current);
     };
     document.addEventListener("fullscreenchange", onChange);
     document.addEventListener("webkitfullscreenchange", onChange);
@@ -454,7 +474,8 @@ export function Map3D({
     };
   }, []);
   // Fallback full screen: Esc exits it even when focus sits on the
-  // button or elsewhere, and the page behind it cannot scroll.
+  // button or elsewhere, and the page behind it cannot scroll
+  // (booth's body fs-lock class, not an inline style).
   useEffect(() => {
     if (!fallbackFullscreen) return;
     const onKey = (e: KeyboardEvent) => {
@@ -464,11 +485,10 @@ export function Map3D({
       }
     };
     document.addEventListener("keydown", onKey, true);
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    document.body.classList.add("map-fs-lock");
     return () => {
       document.removeEventListener("keydown", onKey, true);
-      document.body.style.overflow = prevOverflow;
+      document.body.classList.remove("map-fs-lock");
     };
   }, [fallbackFullscreen]);
   useEffect(() => {
@@ -854,36 +874,50 @@ export function Map3D({
     applyFraming();
     resetRequestedRef.current = false;
   };
-  // Full screen toggle. Native first (desktop, Android, iPad,
-  // with the webkit prefix for older Safari); if the element has
-  // no requestFullscreen at all, or the request rejects, fall
-  // back to the CSS full screen so the button always does
-  // something visible. iPhone Safari takes the fallback every
-  // time: it has no element Full Screen API, so a native-only
-  // button would silently do nothing on Freddy's phone.
+  // Full screen toggle, the vocal booth's enter/exit exactly:
+  // native first on the CONTAINER (desktop, Android, iPad, with
+  // the webkit prefix for older Safari); if the element has no
+  // requestFullscreen at all, or the request rejects, or no
+  // fullscreenchange arrives within 450 ms, fall back to the
+  // fixed-overlay class on the container so the button always
+  // does something visible. iPhone Safari takes the fallback
+  // every time: it has no element Full Screen API, so a
+  // native-only button would silently do nothing on Freddy's
+  // phone.
+  const enterFallbackFullscreen = () => {
+    enteringRef.current = false;
+    setFallbackFullscreen(true);
+  };
   const exitFullscreen = () => {
-    if (document.fullscreenElement) {
-      const exit = document.exitFullscreen ?? (document as unknown as { webkitExitFullscreen?: () => void }).webkitExitFullscreen;
-      if (exit) void exit.call(document);
+    if (fallbackFullscreen) {
+      setFallbackFullscreen(false);
+      return;
     }
-    setFallbackFullscreen(false);
+    const exit = document.exitFullscreen ?? (document as unknown as { webkitExitFullscreen?: () => void }).webkitExitFullscreen;
+    if (exit && document.fullscreenElement) void exit.call(document);
   };
   const toggleFullscreen = () => {
     if (isFullscreen) {
       exitFullscreen();
       return;
     }
-    const el = planeRef.current;
+    const el = containerRef.current;
     if (!el) return;
     const request = (el as unknown as { requestFullscreen?: () => Promise<void>; webkitRequestFullscreen?: () => void }).requestFullscreen ??
       (el as unknown as { webkitRequestFullscreen?: () => void }).webkitRequestFullscreen;
     if (!request || document.fullscreenEnabled === false) {
-      setFallbackFullscreen(true);
+      enterFallbackFullscreen();
       return;
     }
+    enteringRef.current = true;
     Promise.resolve()
       .then(() => request.call(el))
-      .catch(() => setFallbackFullscreen(true));
+      .catch(() => enterFallbackFullscreen());
+    // If no fullscreenchange arrives and no element took over
+    // (limited Safari builds), fall back to the overlay.
+    window.setTimeout(() => {
+      if (enteringRef.current && !document.fullscreenElement && !fallbackFullscreen) enterFallbackFullscreen();
+    }, 450);
   };
   const goToCrumb = (index: number) => {
     const id = path[index];
@@ -1429,22 +1463,31 @@ export function Map3D({
   }
 
   return (
-    <div>
+    <div
+      ref={containerRef}
+      className={
+        isFullscreen
+          ? fallbackFullscreen
+            ? "map-container map-fullscreen-fallback map-fullscreen-clean"
+            : "map-container map-fullscreen-clean"
+          : "map-container"
+      }
+    >
       {posture.length === 0 ? (
-        <p className="small">
+        <p className="small map-clean-hide">
           3-D map - follow a secret through the repo. Showing {drawn.length} of {findings.length} findings and {fileNodes.length} files. Tap a finding to highlight its track; tap a file to see its detail, then filter the list from there.
         </p>
       ) : (
-        <p className="small">
+        <p className="small map-clean-hide">
           3-D map - follow a finding through the repo. Showing {drawn.length} of {findings.length} secrets and {visiblePosture.length} of {posture.length} posture issues across {fileNodes.length} files. Tap a finding to highlight its track; tap a file to see its detail, then filter the list from there.
         </p>
       )}
       {anyCapBinds ? (
-        <p className="small">
+        <p className="small map-clean-hide">
           Map caps: {MAP_MAX_SECRET_NODES} secrets, {MAP_MAX_POSTURE_NODES} posture issues, {MAP_MAX_FILE_NODES} files.{secretCapNote ? ` ${secretCapNote}` : ""}{postureCapNote ? ` ${postureCapNote}` : ""}{fileCapNote ? ` ${fileCapNote}` : ""}
         </p>
       ) : null}
-      <p className="map-legend" aria-label="Map legend">
+      <p className="map-legend map-clean-hide" aria-label="Map legend">
         <span><b>●</b> Centre - this repo</span>
         <span><b>━━</b> Used in non-test code</span>
         <span><b>┄┄</b> Used in tests only</span>
@@ -1458,7 +1501,7 @@ export function Map3D({
         <span>Every node is reachable from the jump list below; tap a node to select it</span>
       </p>
       {categoriesPresent.length > 1 ? (
-        <div className="map-toolbar" role="group" aria-label="Map category filters">
+        <div className="map-toolbar map-clean-hide" role="group" aria-label="Map category filters">
           {categoriesPresent.map(({ category, count }) => (
             <button
               key={category}
@@ -1472,7 +1515,7 @@ export function Map3D({
           ))}
         </div>
       ) : null}
-      <div className="map-toolbar" role="group" aria-label="Map controls">
+      <div className="map-toolbar map-clean-hide" role="group" aria-label="Map controls">
         <button type="button" aria-label="Reset view" onClick={resetView}>
           Reset view
         </button>
@@ -1500,7 +1543,7 @@ export function Map3D({
         </label>
       </div>
       <div
-        className={fallbackFullscreen ? "map-plane map-fullscreen-fallback" : "map-plane"}
+        className="map-plane"
         ref={planeRef}
         tabIndex={0}
         role="group"
@@ -1543,19 +1586,19 @@ export function Map3D({
           )}
         </button>
       </div>
-      <p className="small map-hint">
+      <p className="small map-hint map-clean-hide">
         Swipe to spin the map, pinch or scroll to zoom, tap a node to select it. Swiping inside the map never scrolls the page. Node captions, edge labels, and test connections appear as you zoom in, and always for the selected track. Press [ and ] to step between neighbours, 0 to reset the view, Esc to deselect or to leave full screen.
       </p>
       {categoriesPresent.length > 1 ? (
-        <p className="small map-hint">Category buttons above the plane show or hide each category; the lists below never change.</p>
+        <p className="small map-hint map-clean-hide">Category buttons above the plane show or hide each category; the lists below never change.</p>
       ) : null}
       {findings.length === 0 && posture.length === 0 ? (
-        <p className="small">No secrets in this report and no posture issues either, so the map shows just this repo. Scan a repo with secrets to see its findings and files mapped here.</p>
+        <p className="small map-clean-hide">No secrets in this report and no posture issues either, so the map shows just this repo. Scan a repo with secrets to see its findings and files mapped here.</p>
       ) : findings.length > 0 && !hasUsage && foundRefs === 0 ? (
-        <p className="small">These findings carry no usage data, so there are no edges yet - the nodes are the findings and the files that hold them.</p>
+        <p className="small map-clean-hide">These findings carry no usage data, so there are no edges yet - the nodes are the findings and the files that hold them.</p>
       ) : null}
       {activeNodeId ? (
-        <nav className="map-breadcrumb" aria-label="Map breadcrumb">
+        <nav className="map-breadcrumb map-clean-hide" aria-label="Map breadcrumb">
           {path.map((id, i) => (
             <span key={`${id}-${i}`}>
               {i > 0 ? <span aria-hidden="true"> › </span> : null}
