@@ -12,10 +12,13 @@
 //      resume_scan takes a cursor and continues a still-running scan.
 //   3. tools/call list_checks returns the plain-English check descriptions
 //   4. tools/call scan_repo Squ1zM0/TechDirect returns the known FULL
-//      result (73/C, 0 secrets, 4 vulns) — with the full detail present
+//      result (66/C, 0 secrets, 4 vulns) — with the full detail present
 //      (vulnerability IDs, js-yaml, fixed versions). Phase 19: 73, not
 //      83 — the new script-injection check found a real ${{ }} in a
 //      run: block in network-validation.yml (verified by hand).
+//      Phase 22: 66, not 73 - two genuine new findings (low
+//      no-precommit-secret-scan, medium workflow-missing-permissions
+//      in network-validation.yml, both verified by hand).
 //   5. tools/call scan_repo Squ1zM0/GitSecure returns 100/A with 39 secrets
 //      counted — and the response DOES carry the full detail (file names,
 //      line numbers, redacted fragments) while containing NO full fake
@@ -179,7 +182,7 @@ async function main() {
   check("list_checks names the secret usage check (in use vs dead end)", /secret usage/i.test(checksText) && /dead end/i.test(checksText));
   check("list_checks does not scan (no report JSON / score field)", !checksText.includes('"score"') && !checksText.includes('"counts"'));
 
-  // 4. scan_repo TechDirect — known result 73/C, 0 secrets, 4 vulns.
+  // 4. scan_repo TechDirect — known result 66/C, 0 secrets, 4 vulns.
   console.log("  calling scan_repo Squ1zM0/TechDirect (live scan, ~15 s)...");
   const td = await client.callTool(
     { name: "scan_repo", arguments: { owner: "Squ1zM0", repo: "TechDirect" } },
@@ -196,7 +199,7 @@ async function main() {
   }
   check("scan_repo TechDirect returns parseable JSON", tdReport !== null);
   check("scan_repo TechDirect kind is full", tdReport?.kind === "full", `kind=${tdReport?.kind}`);
-  check("scan_repo TechDirect score 73 / grade C (Phase 19: script injection in network-validation.yml)", tdReport?.score === 73 && tdReport?.grade === "C", `got ${tdReport?.score}/${tdReport?.grade}`);
+  check("scan_repo TechDirect score 66 / grade C (Phase 22: no-precommit + workflow-missing-permissions)", tdReport?.score === 66 && tdReport?.grade === "C", `got ${tdReport?.score}/${tdReport?.grade}`);
   check("scan_repo TechDirect 0 secrets, 4 vulns", tdReport?.counts?.secrets === 0 && tdReport?.counts?.vulnerabilities === 4, JSON.stringify(tdReport?.counts));
   const tdKeys = tdReport ? Object.keys(tdReport) : [];
   for (const field of ["secrets", "frameworks", "vulnerabilities", "posture", "dependencies"]) {
@@ -333,7 +336,7 @@ async function main() {
   } catch {
     grReport = null;
   }
-  check("get_report TechDirect returns the full report (73/C)", !gr.isError && grReport?.kind === "full" && grReport?.score === 73 && grReport?.grade === "C", toolText(gr).slice(0, 200));
+  check("get_report TechDirect returns the full report (66/C)", !gr.isError && grReport?.kind === "full" && grReport?.score === 66 && grReport?.grade === "C", toolText(gr).slice(0, 200));
 
   // 5c. resume_scan: a bogus cursor is a plain-English error, never a
   // crash — the cursor protocol's failure mode, proved over MCP.
