@@ -7,14 +7,25 @@
 // src/lib/map-3d.ts), never re-laid out, so the sector grouping
 // guarantees survive.
 //
-// Interaction, as Freddy described it: swipe left/right and up/down
-// spins the structure around the pivot (the centroid of the actual
-// nodes, which never moves), pinch and +/- buttons zoom the camera
-// distance (clamped 0.5x to 3x the initial distance), tap selects a
-// node (detail panel, same as the 2-D map). Selecting a node rotates
-// the camera to face it WITHOUT moving the pivot. Traversal
-// (next/previous neighbour, breadcrumb) reuses neighboursOf,
-// traverseStep and traverseBack, same as the 2-D map.
+// Interaction, as Freddy described it: drag/swipe spins the
+// camera around the pivot (the centroid of the actual nodes,
+// which never moves), wheel/pinch dollies the camera, tap
+// selects a node (detail panel, same as the 2-D map). Selecting
+// a node rotates the camera to face it WITHOUT moving the pivot.
+// Traversal (next/previous neighbour, breadcrumb) reuses
+// neighboursOf, traverseStep and traverseBack, same as the 2-D map.
+//
+// The camera is a CAMERA ORBIT, not a model rotation: one
+// THREE.OrbitControls instance orbits the PerspectiveCamera
+// around controls.target (Unistrut builder camera spec, Dec 6,
+// 2026; constants in src/lib/map-3d.ts). Damping glides briefly
+// after release. No zoom buttons: zoom is wheel/pinch dolly
+// only. No press-and-hold menu exists on this map (checked Dec 6,
+// 2026: no long-press, contextmenu or hold handler anywhere in
+// src), so there is nothing to disable the controls for; the
+// tap-vs-drag threshold is the builder's 8 px / 700 ms, and the
+// pointer handlers carry a commented hook where a future hold
+// menu would set controls.enabled = false while it is open.
 //
 // Dropped in 3-D, with the reason (see the design doc): node
 // dragging and pinning. In 3-D the node positions ARE the layout;
@@ -31,35 +42,44 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { PostureIssue, SecretFinding, SecretUsage } from "@/lib/types";
 import {
+  MAP3D_CAMERA_DAMPING_FACTOR,
+  MAP3D_CAMERA_FAR,
+  MAP3D_CAMERA_FRAMING_DIRECTION,
+  MAP3D_CAMERA_MAX_DISTANCE,
+  MAP3D_CAMERA_MAX_POLAR_ANGLE,
+  MAP3D_CAMERA_MAX_POLAR_ANGLE_PARKED,
+  MAP3D_CAMERA_MIN_DISTANCE,
+  MAP3D_CAMERA_NEAR,
+  MAP3D_CAMERA_ROTATE_SPEED,
+  MAP3D_FOG,
   MAP3D_FOV_DEGREES,
+  MAP3D_GRID,
   MAP3D_PICK_THRESHOLD_PX,
+  MAP3D_TAP_MAX_MS,
+  MAP3D_TAP_MOVE_THRESHOLD_PX,
   MAP_CATEGORY_META,
   MAP_CATEGORY_ORDER,
   MAP_MAX_FILE_NODES,
   MAP_MAX_POSTURE_NODES,
   MAP_MAX_SECRET_NODES,
-  boundingSphere,
+  cameraTarget,
   cappedSlice,
   categoryMeta,
-  centroid,
-  clampDistance,
+  defaultCameraDistance,
   edgeLabelText,
-  faceNodeAzimuth,
-  initialCameraDistance,
-  lerpOrbit,
+  framingCameraPosition,
   liftPositions,
   neighboursOf,
-  orbitFromSwipe,
-  orbitToCamera,
   pickNode,
   traverseBack,
   traverseStep,
+  worldBounds,
   type EdgeKind,
   type Map3DNodeKind,
   type MapCategory,
-  type OrbitState,
   type Vec3,
 } from "@/lib/map-3d";
 import {
@@ -281,6 +301,8 @@ interface SceneHandle {
   renderer: THREE.WebGLRenderer;
   scene: THREE.Scene;
   camera: THREE.PerspectiveCamera;
+  controls: OrbitControls;
+  grid: THREE.GridHelper;
   groups: { mesh: THREE.InstancedMesh; records: NodeRecord[] }[];
   repoMesh: THREE.Mesh;
   solidLines: THREE.LineSegments;
@@ -288,9 +310,6 @@ interface SceneHandle {
   labelGroup: THREE.Group;
   dispose: () => void;
 }
-
-const INITIAL_AZIMUTH = 0.6;
-const INITIAL_POLAR = 1.05;
 
 export function Map3D({
   findings,
@@ -325,18 +344,27 @@ export function Map3D({
 
   const planeRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<SceneHandle | null>(null);
-  const orbitRef = useRef<OrbitState | null>(null);
-  const targetRef = useRef<OrbitState | null>(null);
-  const initialOrbitRef = useRef<OrbitState | null>(null);
-  const dirtyRef = useRef(false);
-  const pointersRef = useRef(new Map<number, { x: number; y: number }>());
-  const pinchRef = useRef<{ prevDist: number } | null>(null);
+  const controlsRef = useRef<OrbitControls | null>(null);
+  // Last camera pose, kept across scene rebuilds (theme change,
+  // resize) so a rebuild never snaps the camera back. Only a
+  // reframe (see framedSigRef) or Reset view replaces it.
+  const cameraPoseRef = useRef<{ position: Vec3; target: Vec3 } | null>(null);
+  // Node-set signature the camera was last framed for. A reframe
+  // happens only when this signature changes (node set change),
+  // when the selection context changes, or when Reset view is
+  // pressed; never on data tweaks that leave the node set alone.
+  const framedSigRef = useRef("");
+  const resetRequestedRef = useRef(false);
+  // Latest framing (target + fit distance) for Reset view and
+  // for the render loop's zoom bucket.
+  const framingRef = useRef<{ target: Vec3; distance: number }>({ target: { x: 0, y: 0, z: 0 }, distance: 700 });
   const pressRef = useRef({ time: 0, x: 0, y: 0, moved: false });
-  const gestureRef = useRef<"orbit" | "pinch" | null>(null);
   const zoomedRef = useRef(false);
   const showDetailRef = useRef(showDetail);
-  const sceneDataSigRef = useRef("");
   const interactedRef = useRef(false);
+  // Mirrors the current selection for the scene-build effect, so
+  // a rebuild applies the parked polar cap when a node is parked.
+  const selectedRef = useRef<{ type: "node"; id: string } | null>(null);
 
   useEffect(() => {
     setMounted(true);
@@ -497,9 +525,30 @@ export function Map3D({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [drawn, visiblePosture, fileNodes]);
 
-  const pivot = useMemo(() => centroid([...positions3D.values()]), [positions3D]);
+  // Orbit target: world-bounds centre in x/z, min-y + 0.45 *
+  // height in y. This is the centroid, the middlemost point, the
+  // same pivot as the background work, but computed from the
+  // bounds rather than the node mean: the mean's x/z are pulled by
+  // how many nodes sit on each side and its y by the findings
+  // (+45) vs files (-45) balance, while the bounds formula is the
+  // geometric middle whatever the counts are. For a symmetric
+  // report the two agree; for an asymmetric one the bounds
+  // formula is the middle, so the camera uses it.
+  const pivot = useMemo(() => cameraTarget([...positions3D.values()]), [positions3D]);
   const initialDistance = useMemo(() => {
-    const sphere = boundingSphere([...positions3D.values()]);
+    const bounds = worldBounds([...positions3D.values()]);
+    // Fit radius measured from the orbit TARGET (the bounds
+    // centre), not from the node-mean centroid: the fit sphere
+    // must contain the structure as seen from the target the
+    // camera orbits, and on an asymmetric report the two centres
+    // differ enough to clip an outer node (measured Dec 6: the
+    // centroid radius gave 703 on the seeded self-scan report
+    // and the outer ring clipped at the phone edges; the target
+    // radius frames it whole).
+    const radius = Math.max(
+      0,
+      ...[...positions3D.values()].map((p) => Math.hypot(p.x - pivot.x, p.y - pivot.y, p.z - pivot.z)),
+    );
     // A report with only the repo node has a zero-radius sphere;
     // fit a floor of 140 world units instead so the centre node and
     // its label sit inside the frame with breathing room, like the
@@ -508,12 +557,17 @@ export function Map3D({
     // aspect, so on a portrait phone the narrower horizontal field
     // decides and no outer node is pushed off the side.
     const aspect = viewport.h > 0 ? viewport.w / viewport.h : 1;
-    return initialCameraDistance({ centre: sphere.centre, radius: Math.max(sphere.radius, 140) }, MAP3D_FOV_DEGREES, 1.2, aspect);
-  }, [positions3D, viewport]);
-  const initialOrbit = useMemo<OrbitState>(
-    () => ({ azimuth: INITIAL_AZIMUTH, polar: INITIAL_POLAR, distance: initialDistance, pivot }),
-    [initialDistance, pivot],
+    return defaultCameraDistance(Math.max(radius, 140), bounds.maxDim, MAP3D_FOV_DEGREES, aspect);
+  }, [positions3D, viewport, pivot]);
+  // Node-set signature: the sorted node ids only. Position, radius
+  // or label tweaks do not change it, so they never reframe.
+  const nodeSig = useMemo(
+    () => [...positions3D.keys()].sort().join("|"),
+    [positions3D],
   );
+  useEffect(() => {
+    framingRef.current = { target: pivot, distance: initialDistance };
+  }, [pivot, initialDistance]);
 
   const drawnIds = useMemo(
     () => new Set(["repo", ...drawn.map((e) => nodeIdOfFinding(e.idx)), ...visiblePosture.map((e) => nodeIdOfPosture(e.idx)), ...fileNodes.map((f) => nodeIdOfFile(f.file))]),
@@ -651,7 +705,7 @@ export function Map3D({
     related.add(activeNodeId);
     for (const n of neighbours) related.add(n.id);
   }
-  const isAtFit = (distance: number) => distance >= initialOrbit.distance * 0.95;
+  const isAtFit = (distance: number) => distance >= initialDistance * 0.95;
   const onSelectedTrack = (e: MapEdge3D) =>
     (activeNodeId != null && activeNodeId !== "repo" && (e.fromId === activeNodeId || e.toId === activeNodeId)) ||
     false;
@@ -663,40 +717,58 @@ export function Map3D({
     return true;
   };
 
-  // --- camera control -------------------------------------------------
-  const markDirty = () => {
-    dirtyRef.current = true;
-  };
-  const snapOrbit = (orbit: OrbitState) => {
-    orbitRef.current = { ...orbit, pivot: { ...orbit.pivot } };
-    targetRef.current = { ...orbit, pivot: { ...orbit.pivot } };
-    markDirty();
+  // --- camera control (OrbitControls) --------------------------------
+  // The camera is orbited by a single OrbitControls instance (see
+  // the scene build effect). These helpers only move the camera
+  // position / target and let the controls own the orbit; there is
+  // no custom azimuth/polar/distance state any more.
+  const applyFraming = () => {
+    const handle = sceneRef.current;
+    const controls = controlsRef.current;
+    if (!handle || !controls) return;
+    const { target, distance } = framingRef.current;
+    const pos = framingCameraPosition(target, distance, MAP3D_CAMERA_FRAMING_DIRECTION);
+    handle.camera.position.set(pos.x, pos.y, pos.z);
+    controls.target.set(target.x, target.y, target.z);
+    controls.update();
+    cameraPoseRef.current = { position: { ...pos }, target: { ...target } };
   };
   const selectNode = (id: string) => {
     interactedRef.current = true;
     setSelected({ type: "node", id });
+    selectedRef.current = { type: "node", id };
     setPath(id === "repo" ? ["repo"] : ["repo", id]);
     setNeighbourIdx(0);
-    const target = targetRef.current ?? initialOrbit;
+    const handle = sceneRef.current;
+    const controls = controlsRef.current;
     const pos = positions3D.get(id);
-    const next: OrbitState = pos
-      ? { ...target, azimuth: faceNodeAzimuth(pos, pivot, target.azimuth) }
-      : { ...target };
-    targetRef.current = next;
-    // Selecting a node rotates the camera to face it WITHOUT moving
-    // the pivot, and never changes polar or distance.
-    if (reducedMotion) orbitRef.current = { ...next, pivot: { ...next.pivot } };
-    markDirty();
+    if (!handle || !controls || !pos) return;
+    // Selecting a node rotates the camera to face it WITHOUT
+    // moving the pivot, and never changes polar or distance: keep
+    // the current spherical offset, replace only its azimuth with
+    // the direction from the target to the node.
+    const target = controls.target;
+    const dx = pos.x - target.x;
+    const dz = pos.z - target.z;
+    if (Math.hypot(dx, dz) < 1e-9) return;
+    const offset = handle.camera.position.clone().sub(target);
+    const spherical = new THREE.Spherical().setFromVector3(offset);
+    spherical.theta = Math.atan2(dx, dz);
+    offset.setFromSpherical(spherical);
+    handle.camera.position.copy(target).add(offset);
+    controls.update();
   };
   const deselect = () => {
     setSelected(null);
+    selectedRef.current = null;
     setPath(["repo"]);
     setNeighbourIdx(0);
   };
   const resetView = () => {
-    targetRef.current = { ...initialOrbit, pivot: { ...initialOrbit.pivot } };
-    if (reducedMotion) orbitRef.current = { ...initialOrbit, pivot: { ...initialOrbit.pivot } };
-    markDirty();
+    resetRequestedRef.current = true;
+    framedSigRef.current = nodeSig;
+    applyFraming();
+    resetRequestedRef.current = false;
   };
   const goToCrumb = (index: number) => {
     const id = path[index];
@@ -720,14 +792,6 @@ export function Map3D({
     setPath((p) => traverseStep(p, id));
     selectNode(id);
   };
-  const zoomBy = (factor: number) => {
-    interactedRef.current = true;
-    const target = targetRef.current ?? initialOrbit;
-    const next = { ...target, distance: clampDistance(target.distance * factor, initialOrbit.distance) };
-    targetRef.current = next;
-    if (reducedMotion) orbitRef.current = { ...next, pivot: { ...next.pivot } };
-    markDirty();
-  };
   const toggleCategory = (cat: MapCategory) => {
     setHiddenCats((prev) => {
       const next = new Set(prev);
@@ -749,7 +813,12 @@ export function Map3D({
     const dark = isDark;
     const active = activeNodeId;
     const hasSelection = active !== null && active !== "repo";
-    const distance = orbitRef.current?.distance ?? initialOrbit.distance;
+    // Live camera distance (OrbitControls target to camera); the
+    // fit distance until the scene exists.
+    const controls = controlsRef.current;
+    const distance = controls
+      ? handle.camera.position.distanceTo(controls.target)
+      : initialDistance;
     const dimHex = themeColor(DIM_COLOR, dark);
     const textColor = themeColor({ light: "#1a1a18", dark: "#f0f0ec" }, dark);
     const halo = themeColor(LABEL_HALO, dark);
@@ -866,7 +935,9 @@ export function Map3D({
         addLabel(text, { x: mid.x / n, y: mid.y / n + 12, z: mid.z / n }, 11);
       }
     }
-    markDirty();
+    // No dirty flag: the render loop renders every frame (damping
+    // needs a per-frame controls.update), so rebuilt visuals show
+    // on the next frame without a manual kick.
   };
   const refreshVisualsRef = useRef(refreshVisuals);
   refreshVisualsRef.current = refreshVisuals;
@@ -881,6 +952,10 @@ export function Map3D({
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(width, height);
+    // Transparent renderer, matching the vocal booth 3-D viewer:
+    // no scene.background and no opaque clear colour, so the
+    // container's solid #17222b (see .map-plane in globals.css)
+    // shows through. The fog colour matches that background.
     renderer.setClearColor(0x000000, 0);
     renderer.domElement.setAttribute("aria-hidden", "true");
     renderer.domElement.style.display = "block";
@@ -888,7 +963,35 @@ export function Map3D({
     renderer.domElement.style.height = "100%";
     el.appendChild(renderer.domElement);
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(MAP3D_FOV_DEGREES, width / height, 1, 10000);
+    scene.fog = new THREE.Fog(MAP3D_FOG.color, MAP3D_FOG.near, MAP3D_FOG.far);
+    const camera = new THREE.PerspectiveCamera(MAP3D_FOV_DEGREES, width / height, MAP3D_CAMERA_NEAR, MAP3D_CAMERA_FAR);
+    // One OrbitControls instance orbits the camera around
+    // controls.target. Damping glides briefly after release
+    // (off under prefers-reduced-motion, so the view stops dead).
+    // Only the builder-spec settings are overridden: damping,
+    // rotate speed, dolly limits and the polar cap. enablePan,
+    // enableZoom, zoomSpeed, panSpeed, mouseButtons, touches,
+    // autoRotate and screenSpacePanning all stay at the
+    // OrbitControls defaults (left / one-finger rotate, wheel /
+    // pinch dolly, right / two-finger pan).
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = !reducedMotion;
+    controls.dampingFactor = MAP3D_CAMERA_DAMPING_FACTOR;
+    controls.rotateSpeed = MAP3D_CAMERA_ROTATE_SPEED;
+    controls.minDistance = MAP3D_CAMERA_MIN_DISTANCE;
+    controls.maxDistance = MAP3D_CAMERA_MAX_DISTANCE;
+    controls.maxPolarAngle =
+      selectedRef.current !== null ? MAP3D_CAMERA_MAX_POLAR_ANGLE_PARKED : MAP3D_CAMERA_MAX_POLAR_ANGLE;
+    renderer.domElement.style.touchAction = "none";
+    // Floor grid, matching the vocal booth viewer: 220 units, 55
+    // divisions, centre lines #5a6672, grid lines #2e343b, at
+    // y = -1.12, transparent at opacity 0.32. Subtle by design, so
+    // it never fights the nodes or their labels.
+    const grid = new THREE.GridHelper(MAP3D_GRID.size, MAP3D_GRID.divisions, MAP3D_GRID.centerColor, MAP3D_GRID.gridColor);
+    grid.position.y = MAP3D_GRID.y;
+    (grid.material as THREE.Material).transparent = true;
+    (grid.material as THREE.Material).opacity = MAP3D_GRID.opacity;
+    scene.add(grid);
     scene.add(new THREE.AmbientLight(0xffffff, 1.4));
     const dir = new THREE.DirectionalLight(0xffffff, 1.2);
     dir.position.set(200, 400, 200);
@@ -938,12 +1041,17 @@ export function Map3D({
       renderer,
       scene,
       camera,
+      controls,
+      grid,
       groups,
       repoMesh,
       solidLines,
       dashedLines,
       labelGroup,
       dispose: () => {
+        controls.dispose();
+        grid.geometry.dispose();
+        (grid.material as THREE.Material).dispose();
         for (const g of groups) {
           g.mesh.geometry.dispose();
           (g.mesh.material as THREE.Material).dispose();
@@ -964,22 +1072,25 @@ export function Map3D({
     };
     if (sceneRef.current) sceneRef.current.dispose();
     sceneRef.current = handle;
-    // New data resets the camera to the fit view. A resize alone
-    // (viewport change, same nodes) keeps the user's camera once
-    // they have interacted; before the first interaction the camera
-    // follows the fit, so the aspect measured after mount still
-    // lands (the first build runs on the default viewport, the
-    // measured one arrives a render later).
-    const sig = JSON.stringify(nodeRecords.map((r) => [r.id, r.position.x, r.position.y, r.position.z]));
-    const dataChanged = sceneDataSigRef.current !== sig;
-    sceneDataSigRef.current = sig;
-    if (dataChanged || !interactedRef.current || !orbitRef.current || !targetRef.current) {
-      orbitRef.current = { ...initialOrbit, pivot: { ...initialOrbit.pivot } };
-      targetRef.current = { ...initialOrbit, pivot: { ...initialOrbit.pivot } };
+    controlsRef.current = controls;
+    // Reframe ONLY when the node set changed, when Reset view was
+    // pressed, or on the very first build (no saved pose). A data
+    // tweak that leaves the node set alone, a theme change, or a
+    // resize rebuilds the scene but restores the saved camera pose
+    // instead of snapping back to fit.
+    const nodeSetChanged = framedSigRef.current !== nodeSig;
+    if (nodeSetChanged || resetRequestedRef.current || !cameraPoseRef.current) {
+      framedSigRef.current = nodeSig;
+      resetRequestedRef.current = false;
+      applyFraming();
+      zoomedRef.current = false;
+      setZoomed(false);
+    } else {
+      const pose = cameraPoseRef.current;
+      handle.camera.position.set(pose.position.x, pose.position.y, pose.position.z);
+      controls.target.set(pose.target.x, pose.target.y, pose.target.z);
+      controls.update();
     }
-    initialOrbitRef.current = { ...initialOrbit, pivot: { ...initialOrbit.pivot } };
-    zoomedRef.current = false;
-    setZoomed(false);
     refreshVisualsRef.current();
     const ro = new ResizeObserver(() => {
       const w = el.clientWidth || 640;
@@ -987,16 +1098,16 @@ export function Map3D({
       renderer.setSize(w, h);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
-      markDirty();
     });
     ro.observe(el);
     return () => {
       ro.disconnect();
       handle.dispose();
       if (sceneRef.current === handle) sceneRef.current = null;
+      if (controlsRef.current === controls) controlsRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mounted, nodeRecords, edges, isDark, initialOrbit]);
+  }, [mounted, nodeRecords, edges, isDark, pivot, initialDistance, nodeSig, reducedMotion]);
 
   // Visuals follow selection, filters, zoom bucket, detail mode.
   useEffect(() => {
@@ -1004,69 +1115,77 @@ export function Map3D({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected, hiddenCats, zoomed, showDetail, isDark]);
 
-  // Render loop: eases the camera toward its target and renders
-  // only when something moved. No auto-rotate: with no target
-  // change the loop renders nothing after the first frame.
+  // Parked polar cap: while a single node is selected (detail
+  // panel open, the analog of the builder's Fittings view) the
+  // camera may swing almost fully under the node; on deselect the
+  // 99 deg cap restores. The scene build applies the same rule
+  // from selectedRef when it creates the controls.
+  useEffect(() => {
+    const controls = controlsRef.current;
+    if (!controls) return;
+    controls.maxPolarAngle =
+      selected !== null ? MAP3D_CAMERA_MAX_POLAR_ANGLE_PARKED : MAP3D_CAMERA_MAX_POLAR_ANGLE;
+    controls.update();
+  }, [selected]);
+
+  // Render loop: controls.update() every animation frame, so
+  // damping glides briefly after release, then render. No
+  // auto-rotate: with no input the controls settle and the frame
+  // is static. The loop also keeps the saved camera pose current
+  // (so a scene rebuild restores it), tracks the zoom bucket, and
+  // publishes the live camera angles for the drag test hook.
   useEffect(() => {
     let raf = 0;
-    let last = performance.now();
-    const tick = (now: number) => {
+    const tick = () => {
       raf = requestAnimationFrame(tick);
       const handle = sceneRef.current;
-      const current = orbitRef.current;
-      const target = targetRef.current;
-      if (!handle || !current || !target) return;
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
-      const azDelta = Math.abs(((target.azimuth - current.azimuth + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
-      const needsEase =
-        azDelta > 0.0005 || Math.abs(target.polar - current.polar) > 0.0005 || Math.abs(target.distance - current.distance) > 0.5;
-      if (needsEase) {
-        const t = reducedMotion ? 1 : 1 - Math.exp(-dt * 10);
-        orbitRef.current = lerpOrbit(current, target, t);
-        markDirty();
-      }
-      const curOrbit = orbitRef.current ?? current;
+      const controls = controlsRef.current;
+      if (!handle || !controls) return;
+      controls.update();
+      const target = controls.target;
+      const offset = handle.camera.position.clone().sub(target);
+      const distance = offset.length();
+      cameraPoseRef.current = {
+        position: { x: handle.camera.position.x, y: handle.camera.position.y, z: handle.camera.position.z },
+        target: { x: target.x, y: target.y, z: target.z },
+      };
+      // Read-only debug hook for the interaction tests: live
+      // camera azimuth (deg), polar (deg) and distance. Nothing
+      // here writes state; the drag test reads it.
+      (window as unknown as { __map3dCamera?: { azimuthDeg: number; polarDeg: number; distance: number } }).__map3dCamera = {
+        azimuthDeg: (Math.atan2(offset.x, offset.z) * 180) / Math.PI,
+        polarDeg: (Math.acos(Math.min(1, Math.max(-1, offset.y / (distance || 1)))) * 180) / Math.PI,
+        distance,
+      };
       // Zoom bucket: captions and test edges flip when the camera
       // passes 0.8x the initial distance.
-      const initial = initialOrbitRef.current;
-      if (initial) {
-        const z = curOrbit.distance < initial.distance * 0.8 || showDetailRef.current;
-        if (z !== zoomedRef.current) {
-          zoomedRef.current = z;
-          setZoomed(z);
-        }
+      const z = distance < framingRef.current.distance * 0.8 || showDetailRef.current;
+      if (z !== zoomedRef.current) {
+        zoomedRef.current = z;
+        setZoomed(z);
       }
-      if (!dirtyRef.current) return;
-      dirtyRef.current = false;
-      const { position, lookAt } = orbitToCamera(curOrbit);
-      handle.camera.position.set(position.x, position.y, position.z);
-      handle.camera.lookAt(lookAt.x, lookAt.y, lookAt.z);
       handle.renderer.render(handle.scene, handle.camera);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reducedMotion]);
+  }, []);
 
-  // Wheel zoom: the handler is attached NATIVELY (passive: false)
-  // so it can preventDefault; wheel over the map zooms, the page
-  // scrolls normally outside the map box.
-  useEffect(() => {
-    if (!mounted) return;
-    const el = planeRef.current;
-    if (!el) return;
-    const onWheel = (ev: WheelEvent) => {
-      ev.preventDefault();
-      interactedRef.current = true;
-      zoomBy(Math.exp(ev.deltaY * 0.0015));
-    };
-    el.addEventListener("wheel", onWheel, { passive: false });
-    return () => el.removeEventListener("wheel", onWheel);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mounted, initialOrbit]);
-
-  // --- pointer handling (one code path for mouse/touch/pen) --------
+  // --- pointer handling (tap selection only) ------------------------
+  // OrbitControls owns drag, pinch and wheel on the canvas. These
+  // handlers only detect a tap: under 8 px of movement and under
+  // 700 ms (the builder's tap-vs-drag threshold). A tap picks the
+  // nearest node within MAP3D_PICK_THRESHOLD_PX of the tap point
+  // using the LIVE camera pose (camera position + controls
+  // target), or deselects when it lands on empty space.
+  //
+  // HOLD-MENU HOOK: this map has no press-and-hold / long-press
+  // menu (checked Dec 6, 2026: no long-press, contextmenu or hold
+  // handler anywhere in src). If one is ever added, it must set
+  // controlsRef.current.enabled = false while it is open (the
+  // builder disables its controls for the 500 ms hold, 16 px move
+  // cancels it) and restore enabled = true on close, so a hold
+  // never also spins the camera.
   const pointFromEvent = (e: { clientX: number; clientY: number; currentTarget: Element }) => {
     const rect = e.currentTarget.getBoundingClientRect();
     return { x: e.clientX - rect.left, y: e.clientY - rect.top };
@@ -1074,86 +1193,39 @@ export function Map3D({
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
     interactedRef.current = true;
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // A released pointer has nothing to capture; the gesture ends.
-    }
     const pt = pointFromEvent(e);
-    pointersRef.current.set(e.pointerId, pt);
     pressRef.current = { time: Date.now(), x: pt.x, y: pt.y, moved: false };
-    if (pointersRef.current.size === 2) {
-      const [a, b] = [...pointersRef.current.values()];
-      pinchRef.current = { prevDist: Math.hypot(a.x - b.x, a.y - b.y) };
-      gestureRef.current = "pinch";
-      return;
-    }
-    gestureRef.current = "orbit";
   };
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!pointersRef.current.has(e.pointerId)) return;
+    if (pressRef.current.time === 0) return;
     const pt = pointFromEvent(e);
-    pointersRef.current.set(e.pointerId, pt);
-    if (Math.hypot(pt.x - pressRef.current.x, pt.y - pressRef.current.y) > 8) pressRef.current.moved = true;
-    if (pointersRef.current.size === 2 && pinchRef.current) {
-      const [a, b] = [...pointersRef.current.values()];
-      const dist = Math.hypot(a.x - b.x, a.y - b.y);
-      const prev = pinchRef.current;
-      if (dist > 0 && prev.prevDist > 0) {
-        const target = targetRef.current ?? initialOrbit;
-        const next = { ...target, distance: clampDistance(target.distance * (prev.prevDist / dist), initialOrbit.distance) };
-        targetRef.current = next;
-        if (reducedMotion) orbitRef.current = { ...next, pivot: { ...next.pivot } };
-        markDirty();
-      }
-      pinchRef.current = { prevDist: dist };
-      return;
-    }
-    if (gestureRef.current === "orbit") {
-      const target = targetRef.current ?? initialOrbit;
-      // Swipe deltas are read from the last pointer position, kept
-      // in a ref on the element so the updater never reads stale
-      // state. The last point is stored on the pointer record.
-      const last = (e.currentTarget as HTMLDivElement & { __lastPt?: { x: number; y: number } }).__lastPt ?? pressRef.current;
-      const dx = pt.x - last.x;
-      const dy = pt.y - last.y;
-      (e.currentTarget as HTMLDivElement & { __lastPt?: { x: number; y: number } }).__lastPt = pt;
-      targetRef.current = orbitFromSwipe(target, dx, dy);
-      if (reducedMotion) orbitRef.current = { ...targetRef.current, pivot: { ...targetRef.current.pivot } };
-      markDirty();
-    }
+    if (Math.hypot(pt.x - pressRef.current.x, pt.y - pressRef.current.y) > MAP3D_TAP_MOVE_THRESHOLD_PX) pressRef.current.moved = true;
   };
   const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    pointersRef.current.delete(e.pointerId);
-    if (pointersRef.current.size < 2) pinchRef.current = null;
-    if (pointersRef.current.size === 0) {
-      const wasTap = !pressRef.current.moved && Date.now() - pressRef.current.time < 300;
-      const pt = pointFromEvent(e);
-      if (wasTap && gestureRef.current === "orbit") {
-        const handle = sceneRef.current;
-        const orbit = orbitRef.current;
-        const el = planeRef.current;
-        if (handle && orbit && el) {
-          const id = pickNode(
-            pt,
-            nodeRecords.map((r) => ({ id: r.id, position: r.position })),
-            orbitToCamera(orbit),
-            { width: el.clientWidth || 640, height: el.clientHeight || 420 },
-            MAP3D_PICK_THRESHOLD_PX,
-            MAP3D_FOV_DEGREES,
-          );
-          if (id) selectNode(id);
-          else deselect();
-        }
-      }
-      gestureRef.current = null;
-      (e.currentTarget as HTMLDivElement & { __lastPt?: { x: number; y: number } }).__lastPt = undefined;
-    }
+    const wasTap = !pressRef.current.moved && Date.now() - pressRef.current.time < MAP3D_TAP_MAX_MS;
+    pressRef.current = { time: 0, x: 0, y: 0, moved: false };
+    if (!wasTap) return;
+    const handle = sceneRef.current;
+    const controls = controlsRef.current;
+    const el = planeRef.current;
+    if (!handle || !controls || !el) return;
+    const pt = pointFromEvent(e);
+    const id = pickNode(
+      pt,
+      nodeRecords.map((r) => ({ id: r.id, position: r.position })),
+      {
+        position: { x: handle.camera.position.x, y: handle.camera.position.y, z: handle.camera.position.z },
+        lookAt: { x: controls.target.x, y: controls.target.y, z: controls.target.z },
+      },
+      { width: el.clientWidth || 640, height: el.clientHeight || 420 },
+      MAP3D_PICK_THRESHOLD_PX,
+      MAP3D_FOV_DEGREES,
+    );
+    if (id) selectNode(id);
+    else deselect();
   };
-  const onPointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
-    pointersRef.current.delete(e.pointerId);
-    if (pointersRef.current.size < 2) pinchRef.current = null;
-    if (pointersRef.current.size === 0) gestureRef.current = null;
+  const onPointerCancel = () => {
+    pressRef.current = { time: 0, x: 0, y: 0, moved: false };
   };
   const onPlaneKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Escape") {
@@ -1278,12 +1350,6 @@ export function Map3D({
         </div>
       ) : null}
       <div className="map-toolbar" role="group" aria-label="Map controls">
-        <button type="button" aria-label="Zoom in" onClick={() => zoomBy(0.8)}>
-          Zoom in
-        </button>
-        <button type="button" aria-label="Zoom out" onClick={() => zoomBy(1.25)}>
-          Zoom out
-        </button>
         <button type="button" aria-label="Reset view" onClick={resetView}>
           Reset view
         </button>
@@ -1315,7 +1381,7 @@ export function Map3D({
         ref={planeRef}
         tabIndex={0}
         role="group"
-        aria-label="3-D usage map plane. Swipe to spin, pinch to zoom, tap a node to select it."
+        aria-label="3-D usage map plane. Drag to spin, pinch or scroll to zoom, tap a node to select it."
         onKeyDown={onPlaneKeyDown}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
@@ -1326,7 +1392,7 @@ export function Map3D({
         <p className="map-sr-summary">{srSummary}</p>
       </div>
       <p className="small map-hint">
-        Swipe to spin the map, pinch or use the zoom buttons to zoom, tap a node to select it. Node captions, edge labels, and test connections appear as you zoom in, and always for the selected track. Press [ and ] to step between neighbours, 0 to reset the view, Esc to deselect.
+        Swipe to spin the map, pinch or scroll to zoom, tap a node to select it. Node captions, edge labels, and test connections appear as you zoom in, and always for the selected track. Press [ and ] to step between neighbours, 0 to reset the view, Esc to deselect.
       </p>
       {categoriesPresent.length > 1 ? (
         <p className="small map-hint">Category buttons above the plane show or hide each category; the lists below never change.</p>

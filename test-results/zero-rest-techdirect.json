@@ -29,7 +29,7 @@
     "historyCommitsScanned": 62
   },
   "summary": "Scan complete. No leaked secrets were found in the files scanned; 4 known vulnerabilities in dependencies; 6 security hygiene issues to fix. The full detail is in this report - no sign-in needed.",
-  "scannedAt": "2026-12-06T03:21:01.126Z",
+  "scannedAt": "2026-12-06T05:10:16.588Z",
   "historyDepth": "Full history, newest first.",
   "limits": [
     "Scanned all 2802 files in the tree (binary, dist, node_modules and .next skipped - generated/vendored paths, not source files).",
@@ -151,5 +151,12 @@
       "file": ".github/workflows/network-validation.yml",
       "line": 118
     }
-  ]
+  ],
+  "allowlist": {
+    "present": false,
+    "file": ".gitsecure-allowlist.json",
+    "entries": [],
+    "suppressedTotal": 0,
+    "notes": []
+  }
 }

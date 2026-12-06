@@ -452,9 +452,14 @@ details.group[open ] .group-body { animation: group-in 180ms ease; }
  * touch-action none (set inline on the plane) keeps every swipe
  * inside the box. Node and edge labels are canvas sprites with
  * their halo drawn in code (see makeLabelSprite in Map3D.tsx) -
- * there are no SVG node/edge rules left. */
-.map-plane { height: 540px; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; }
-.map-plane canvas { display: block; width: 100%; height: 100%; }
+ * there are no SVG node/edge rules left. The plane background is
+ * solid #17222b in both light and dark mode, matching the vocal
+ * booth 3-D viewer (Dec 5, 2026): the 3-D environment is the scene,
+ * not the page chrome, so the page-body gradient never enters the
+ * viewer. The renderer is transparent, so this colour shows
+ * through the canvas. */
+.map-plane { height: 540px; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; background: #17222b; }
+.map-plane canvas { display: block; width: 100%; height: 100%; touch-action: none; }
 .map-plane:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .map-toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
 .map-toolbar button { min-height: 44px; padding: 6px 12px; }

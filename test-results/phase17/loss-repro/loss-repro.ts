@@ -120,6 +120,7 @@ const HEAD: HeadPartial = {
   secrets: [], frameworks: [], dependencies: [],
   posture: [{ id: "no-security-md", title: "No SECURITY.md", severity: "low", detail: "No SECURITY.md.", fix: "Add one." }],
   unpinnedCount: 0, historyMethod: "api", retainedIncomplete: false,
+  allowlist: { present: false, entries: [], notes: [], headSuppressed: [] },
 };
 
 const ids = (fs: SecretFinding[]) =>

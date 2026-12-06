@@ -82,6 +82,52 @@ function ScoreCard({ report, paused }: { report: FullReport; paused?: boolean })
   );
 }
 
+function AllowlistSection({ report }: { report: FullReport }) {
+  const allowlist = report.allowlist;
+  // Older cached reports have no allowlist field at all, and a repo
+  // with no allowlist file has nothing to show - the section only
+  // renders when the file exists, even if zero entries applied.
+  if (!allowlist?.present) return null;
+  return (
+    <div className="card">
+      <h2>Allowlist ({allowlist.file})</h2>
+      <p>
+        {allowlist.suppressedTotal === 0 ? (
+          <>This repo declares an allowlist, but no entry suppressed a finding in this scan. The entries below are still listed, so nothing is hidden silently.</>
+        ) : (
+          <>This repo declares known-safe values. {allowlist.suppressedTotal} finding{allowlist.suppressedTotal === 1 ? "" : "s"} {allowlist.suppressedTotal === 1 ? "was" : "were"} suppressed by the entries below and {allowlist.suppressedTotal === 1 ? "does" : "do"} not count toward the score. Suppressed findings are listed nowhere else in this report.</>
+        )}
+      </p>
+      {allowlist.entries.length === 0 ? (
+        <p>No valid entries - every entry in the file was ignored, see the notes below.</p>
+      ) : (
+        <ul>
+          {allowlist.entries.map((e, i) => (
+            <li key={`${e.rule}-${i}`}>
+              <b>{e.rule}</b> ({e.kind}
+              {e.digestPrefix ? `, digest ${e.digestPrefix}...` : ""}
+              {e.path ? `, path ${e.path}` : ""}
+              {e.pattern ? `, pattern ${e.pattern}` : ""})
+              {" - "}{e.reason}
+              {" - "}{e.suppressed === 0 ? "suppressed nothing in this scan" : `suppressed ${e.suppressed} finding${e.suppressed === 1 ? "" : "s"}`}
+            </li>
+          ))}
+        </ul>
+      )}
+      {allowlist.notes.length > 0 ? (
+        <>
+          <p><b>Notes</b></p>
+          <ul>
+            {allowlist.notes.map((n) => (
+              <li key={n}>{n}</li>
+            ))}
+          </ul>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
 export default function ReportView({ report, paused }: { report: FullReport; paused?: boolean }) {
   return (
     <div className="report-hero">
@@ -115,6 +161,8 @@ export default function ReportView({ report, paused }: { report: FullReport; pau
           inside SecretsList / Map3D. */}
         <SecretsList secrets={report.secrets} posture={report.posture} owner={report.owner} repo={report.repo} branch={report.branch} />
       </div>
+
+      <AllowlistSection report={report} />
 
       <div className="card">
         <h2>Frameworks ({report.frameworks.length})</h2>

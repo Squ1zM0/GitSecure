@@ -62,7 +62,11 @@
     "test:phase22-supply": "tsx scripts/test-phase22-supply.ts",
     "test:phase22-hygiene": "tsx scripts/test-phase22-hygiene.ts",
     "test:phase22-code": "tsx scripts/test-phase22-code.ts",
-    "test:phase22-workflow": "tsx scripts/test-phase22-workflow.ts"
+    "test:phase22-workflow": "tsx scripts/test-phase22-workflow.ts",
+    "test:phase22b-phantom-pwned": "tsx scripts/test-phase22b-phantom-pwned.ts",
+    "test:phase22b-lockfile": "tsx scripts/test-phase22b-lockfile.ts",
+    "test:phase22b-leakferret": "tsx scripts/test-phase22b-leakferret.ts",
+    "test:phase22b-allowlist": "tsx scripts/test-phase22b-allowlist.ts"
   },
   "version": "0.1.0"
 }

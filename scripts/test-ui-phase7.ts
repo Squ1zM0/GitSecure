@@ -415,7 +415,12 @@ check("phase11 CSS: verdict sections, dead-end pill and 3-D map classes styled",
 // summary carried are in the server intro copy, asserted in
 // section 2d.
 check("phase18 map: container and intro counts render at server render", usageMap.includes("map-plane") && usageMap.includes("Showing 4 of 4 findings and 7 files."));
-check("phase18 map: toolbar and detail panel exist in the 3-D component source", src("src/components/Map3D.tsx").includes('aria-label="Zoom in"') && src("src/components/Map3D.tsx").includes('className="map-track-detail"') && src("src/components/Map3D.tsx").includes('aria-live="polite"'));
+// Phase 22 follow-ups (Unistrut camera): the Zoom in/out buttons are gone
+// by spec - zoom is wheel/pinch dolly only - so the toolbar assertion now
+// reads Reset view (the control that remains) instead of Zoom in, and a
+// second check guards that no zoom buttons come back.
+check("phase18 map: toolbar and detail panel exist in the 3-D component source", src("src/components/Map3D.tsx").includes('aria-label="Reset view"') && src("src/components/Map3D.tsx").includes('className="map-track-detail"') && src("src/components/Map3D.tsx").includes('aria-live="polite"'));
+check("phase18 map: no zoom buttons (Unistrut camera - zoom is wheel/pinch only)", !src("src/components/Map3D.tsx").includes('aria-label="Zoom in"') && !src("src/components/Map3D.tsx").includes('aria-label="Zoom out"'));
 // The Phase 11 fixtures carry no literal full secret value anywhere
 // (their fragments are redacted placeholders like "abcd…yz", and the
 // map never renders fragments at all - only titles and file:line).

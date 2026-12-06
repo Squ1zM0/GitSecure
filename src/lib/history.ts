@@ -1652,6 +1652,193 @@ export async function scanHistoryViaGit(
 }
 
 // ---------------------------------------------------------------------------
+// Previous lockfile (Phase 22b): the depdrift install-script rule in
+// supply-risks.ts only fires for packages that are NEW relative to
+// the previous lockfile, so the scan needs package-lock.json as it
+// stood at HEAD's first parent. Two paths, same three-way answer:
+//   - a string: the parent lockfile's raw content;
+//   - EMPTY_PREV_LOCKFILE_JSON: the previous package set is KNOWN to
+//     be empty (HEAD is the root commit, or the parent commit has no
+//     package-lock.json), so every install-script package in HEAD is
+//     new and the rule may fire on all of them;
+//   - null: unknown (fetch failed, timeout, rate limit, moved HEAD),
+//     so the rule stays dormant rather than noisy.
+// The distinction between known-empty and unknown is the whole
+// point: the rule skips a null previous lockfile outright because a
+// single lockfile cannot tell new from established, but when the
+// parent is known to have no lockfile there is nothing established
+// to protect. A parent lockfile that exists but is unparseable is
+// returned as-is (raw content); the rule itself treats an
+// unparseable previous lockfile as a skip. Only the ROOT
+// package-lock.json is read: the rule takes a single previous
+// lockfile, so a monorepo with a lockfile per package compares each
+// HEAD lockfile against the root parent one, and a package that is
+// established only in a nested lockfile can be misread as new.
+// Per-lockfile previous content is a follow-up, not this change.
+// No function here ever throws: any failure is null, so a
+// previous-lockfile fetch can never fail a scan.
+// ---------------------------------------------------------------------------
+
+/** Valid empty lock v3 JSON: parses to zero entries, so the rule
+ *  reads every HEAD install-script package as new. */
+export const EMPTY_PREV_LOCKFILE_JSON = '{"lockfileVersion":3,"packages":{}}';
+
+export interface PrevLockfileOptions {
+  /** Test-only: smart-HTTP URL of a mock git server (git path) or a
+   *  mock GitHub API base (API path). Production callers never pass
+   *  either: the URL is always the public github.com repo and the
+   *  API base is always api.github.com. */
+  cloneUrlOverride?: string;
+  apiBase?: string;
+  /** Absolute wall-clock deadline (epoch ms). Past it the clone
+   *  aborts and the API fetches give up, both returning null. */
+  deadlineMs?: number;
+  /** Test-only: byte bound for the git path's pack download
+   *  (default PACK_MAX_BYTES). */
+  maxPackBytes?: number;
+}
+
+/** Git path (primary): a depth-2 shallow clone over the git
+ *  protocol, then readBlob of package-lock.json at HEAD's first
+ *  parent. Depth 2 is the whole ask: HEAD plus its first parent,
+ *  with both trees. The pack is bounded the same way the history
+ *  clone is (PACK_MAX_BYTES via boundedHttp); past it this path
+ *  gives up (null) and the caller falls through to the API path.
+ *  The cloned tip must equal the pinned headSha: the branch may
+ *  have moved between the HEAD resolve and this clone, and a moved
+ *  tip is unknown, not empty. A merge HEAD reads its FIRST parent,
+ *  matching the history walk's diff-against-first-parent rule. */
+export async function readPrevLockfileViaGit(
+  owner: string,
+  repo: string,
+  branch: string,
+  headSha: string,
+  opts: PrevLockfileOptions = {},
+): Promise<string | null> {
+  try {
+    if (!NAME_RE.test(owner) || !NAME_RE.test(repo) || owner.includes("..") || repo.includes("..")) return null;
+    if (!/^[0-9a-f]{40}$/i.test(headSha)) return null;
+    const url = opts.cloneUrlOverride ?? `https://github.com/${owner}/${repo}.git`;
+    const gitHttp = opts.maxPackBytes != null ? boundedGitHttp(http, opts.maxPackBytes) : boundedHttp;
+    const dir = await mkdtemp(join(tmpdir(), "gitsecure-prevlock-"));
+    try {
+      const deadlineMs = opts.deadlineMs;
+      const cloneTimeoutMs = deadlineMs != null ? Math.max(0, deadlineMs - Date.now()) : 0;
+      const controller = deadlineMs != null ? new AbortController() : null;
+      const timer = controller != null ? setTimeout(() => controller.abort(), cloneTimeoutMs) : undefined;
+      try {
+        await git.clone({
+          fs,
+          http: controller != null ? withSignal(gitHttp, controller.signal) : gitHttp,
+          dir, url, ref: branch, singleBranch: true, noCheckout: true, depth: 2,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+      const tip = await git.resolveRef({ fs, dir, ref: branch }).catch(() => null);
+      if (tip !== headSha) return null;
+      const { commit } = await git.readCommit({ fs, dir, oid: headSha });
+      const parent = commit.parent[0] ?? null;
+      if (!parent) return EMPTY_PREV_LOCKFILE_JSON;
+      const { commit: parentCommit } = await git.readCommit({ fs, dir, oid: parent });
+      const { tree } = await git.readTree({ fs, dir, oid: parentCommit.tree });
+      const entry = tree.find((e) => e.type === "blob" && e.path === "package-lock.json");
+      if (!entry) return EMPTY_PREV_LOCKFILE_JSON;
+      // readBlobText returns null for binary content: a lockfile
+      // with a NUL byte is corrupt, so unknown, not empty.
+      return await readBlobText(dir, entry.oid, {});
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** API path (fallback): two small REST calls. The commit object
+ *  carries its parents, so one call learns the parent SHA; the
+ *  contents API then answers the file at that ref as base64. A 404
+ *  on the contents call means the parent commit has no
+ *  package-lock.json, which is known-empty, not unknown: the commit
+ *  itself resolved on the call above, so the repo and ref are real.
+ *  A failed commits call, a rate limit, or any other failure is
+ *  unknown (null). */
+export async function readPrevLockfileViaApi(
+  owner: string,
+  repo: string,
+  headSha: string,
+  opts: PrevLockfileOptions = {},
+): Promise<string | null> {
+  try {
+    if (!NAME_RE.test(owner) || !NAME_RE.test(repo) || owner.includes("..") || repo.includes("..")) return null;
+    if (!/^[0-9a-f]{40}$/i.test(headSha)) return null;
+    const apiBase = (opts.apiBase ?? "https://api.github.com").replace(/\/$/, "");
+    const stats = { restCalls: 0 };
+    const timeLeft = () => (opts.deadlineMs != null ? opts.deadlineMs - Date.now() : null);
+    const timeoutMs = () => {
+      const left = timeLeft();
+      return left != null ? Math.max(50, left) : API_FETCH_TIMEOUT_MS;
+    };
+    const outOfTime = () => {
+      const left = timeLeft();
+      return left != null && left <= 0;
+    };
+    if (outOfTime()) return null;
+    const commitRes = await apiFetch(`${apiBase}/repos/${owner}/${repo}/commits/${encodeURIComponent(headSha)}`, timeoutMs(), stats);
+    if (!commitRes || !commitRes.ok) return null;
+    let commitJson: { parents?: { sha?: string }[] };
+    try {
+      commitJson = (await commitRes.json()) as { parents?: { sha?: string }[] };
+    } catch {
+      return null;
+    }
+    const parent =
+      Array.isArray(commitJson.parents) && typeof commitJson.parents[0]?.sha === "string"
+        ? commitJson.parents[0].sha
+        : null;
+    if (!parent) return EMPTY_PREV_LOCKFILE_JSON;
+    if (outOfTime()) return null;
+    const fileRes = await apiFetch(
+      `${apiBase}/repos/${owner}/${repo}/contents/package-lock.json?ref=${encodeURIComponent(parent)}`,
+      timeoutMs(),
+      stats,
+    );
+    if (!fileRes) return null;
+    if (fileRes.status === 404) return EMPTY_PREV_LOCKFILE_JSON;
+    if (!fileRes.ok) return null;
+    let fileJson: { content?: string; encoding?: string };
+    try {
+      fileJson = (await fileRes.json()) as { content?: string; encoding?: string };
+    } catch {
+      return null;
+    }
+    if (fileJson.encoding !== "base64" || typeof fileJson.content !== "string") return null;
+    return Buffer.from(fileJson.content, "base64").toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
+/** Git first, API when the git path cannot answer: the git path is
+ *  the scan's own history transport (no REST quota, same clone the
+ *  history walk already trusts), and the API path covers the cases
+ *  the git path cannot (a pack past the byte bound, a clone the
+ *  server refuses). Both paths return the same three-way answer
+ *  (content, known-empty, unknown), so the caller treats them
+ *  identically. Never throws. */
+export async function fetchPrevLockContent(
+  owner: string,
+  repo: string,
+  branch: string,
+  headSha: string,
+  opts: PrevLockfileOptions = {},
+): Promise<string | null> {
+  const viaGit = await readPrevLockfileViaGit(owner, repo, branch, headSha, opts);
+  if (viaGit !== null) return viaGit;
+  return readPrevLockfileViaApi(owner, repo, headSha, opts);
+}
+
+// ---------------------------------------------------------------------------
 // Orchestrator (Phase 8): the one entry point scan.ts should call.
 // Order - git protocol first (no REST quota, works on Vercel, cached on
 // repeats), then the git-binary clone (fastest cold path where a binary

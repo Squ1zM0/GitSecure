@@ -141,6 +141,29 @@ export function buildReportMarkdown(report: FullReport, opts?: { paused?: boolea
     report.secrets.forEach((s, i) => out.push(secretSection(s, i)));
   }
 
+  if (report.allowlist?.present) {
+    const a = report.allowlist;
+    out.push(`## Allowlist (${a.file})`, ``);
+    out.push(
+      a.suppressedTotal === 0
+        ? `This repo declares an allowlist, but no entry suppressed a finding in this scan.`
+        : `${a.suppressedTotal} finding${a.suppressedTotal === 1 ? "" : "s"} suppressed by the entries below and not counted toward the score. Suppressed findings are listed nowhere else in this report.`,
+      ``,
+    );
+    if (a.entries.length === 0) {
+      out.push(`No valid entries - every entry in the file was ignored, see the notes below.`, ``);
+    } else {
+      for (const e of a.entries) {
+        out.push(
+          `- **${e.rule}** (${e.kind}${e.digestPrefix ? `, digest ${e.digestPrefix}...` : ""}${e.path ? `, path \`${e.path}\`` : ""}${e.pattern ? `, pattern \`${e.pattern}\`` : ""}) - ${e.reason} - ${e.suppressed === 0 ? "suppressed nothing in this scan" : `suppressed ${e.suppressed} finding${e.suppressed === 1 ? "" : "s"}`}`,
+        );
+      }
+      out.push(``);
+    }
+    for (const n of a.notes) out.push(`- Note: ${n}`);
+    if (a.notes.length > 0) out.push(``);
+  }
+
   out.push(`## Frameworks (${report.frameworks.length})`, ``);
   if (report.frameworks.length === 0) {
     out.push(`No frameworks were fingerprinted in this repo.`, ``);

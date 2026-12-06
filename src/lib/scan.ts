@@ -80,7 +80,7 @@ import { Readable } from "node:stream";
 import { gunzipSync } from "node:zlib";
 import { checkDependencies } from "./osv";
 import { emptyProgress, type ScanProgress } from "./progress";
-import { scanHistory, resolveRemoteHead, type HistoryScanResult } from "./history";
+import { scanHistory, resolveRemoteHead, fetchPrevLockContent, type HistoryScanResult } from "./history";
 import { detectInfraFrameworks, infraFindings, isFirstPartyAction, parseWorkflowActions, parseWorkflowUses } from "./infra";
 import { isSkippablePath } from "./paths";
 import { computeScore, plainSummary } from "./score";
@@ -88,12 +88,15 @@ import { envFileFinding, scanTextForSecrets, type ScannedFile } from "./secrets"
 import { scanTextForCodeRisks, scanRepoWebConfig } from "./code-risks";
 import { scanTextForCiRisks } from "./ci-risks";
 import { scanTextForIacRisks, scanTextForK8sRisks } from "./iac-risks";
-import { scanSupplyRisks } from "./supply-risks";
+import { scanSupplyRisks, lockfileHasInstallScript } from "./supply-risks";
+import { scanPhantomPwned } from "./phantom-pwned";
 import { scanRepoHygiene } from "./hygiene";
 import { scanTextForWorkflowRisks } from "./workflow-risks";
 import { fingerprintFrameworks, parseCargoLock, parseCargoToml, parseComposerJson, parseComposerLock, parseCsproj, parseGemfile, parseGemfileLock, parseGoMod, parseGradle, parsePackagesConfig, parsePackageJson, parsePackageLock, parsePoetryLock, parsePomXml, parsePubspecLock, parsePubspecYaml, parsePyprojectToml, parseRequirements, parseYamlLock, viteFindings } from "./frameworks";
 import { collectPublicKeyIdentities, ensureTriage, triageFindings } from "./triage";
 import { computeUsageForFindings } from "./usage";
+import { applyAllowlist, emptyAllowlistState, parseAllowlistToState } from "./allowlist";
+import { ALLOWLIST_FILENAME, allowlistLimitsLine, applyPathEntries, applyTipCommitSuppression, toAllowlistReport } from "./allowlist-report";
 import { parseResetAtMs } from "./rate-limit";
 import type { Dependency, Framework, FullReport, HeadPartial, PostureIssue, SecretFinding, Vulnerability } from "./types";
 
@@ -1064,7 +1067,7 @@ export async function scanHead(
   // Every file is secret-scanned the moment its content arrives, and
   // only retainable files (manifests, configs, workflows, infra - see
   // retainHeadFile) are kept for the framework / posture steps.
-  const headSecrets: SecretFinding[] = [];
+  let headSecrets: SecretFinding[] = [];
   // Phase 19: code risks are scanned the same way, in the same pass,
   // so every language is covered even when its files are not retained.
   const headCodeRisks: PostureIssue[] = [];
@@ -1080,6 +1083,10 @@ export async function scanHead(
   // Phase 10 triage state (see onEntry + the post-pass below).
   const findingContents = new Map<string, string>();
   const repoPublicKeyIdentities = new Set<string>();
+  // Phase 22b allowlist: the repo-root allowlist file, captured the
+  // moment it arrives (it is not a retained manifest, so the content
+  // would otherwise be gone by the time the post-pass runs).
+  let allowlistContent: string | null = null;
   // Streaming mode: the tarball's own file list, in arrival order.
   const streamedPaths: string[] = [];
   const scannedPaths = new Set<string>();
@@ -1087,6 +1094,8 @@ export async function scanHead(
     scannedCount++;
     scannedPaths.add(path);
     if (streaming) streamedPaths.push(path);
+    // Phase 22b: the allowlist file itself, at the repo root only.
+    if (path === ALLOWLIST_FILENAME) allowlistContent = content;
     // Phase 10: repo-wide public-key identities (Layer 2 counterpart
     // check) are collected from every file as it arrives, and the
     // content of every file that produced a finding is kept (up to
@@ -1277,6 +1286,25 @@ export async function scanHead(
     usage: f.usage,
   }));
 
+  // Phase 22b allowlist (HEAD): apply AFTER secrets and triage, so
+  // triage keeps working underneath - a kept finding still carries
+  // its triage verdict and score weight, and a suppressed finding is
+  // removed before the score is computed. Digest and pattern entries
+  // recover the raw matched value from the finding's file content
+  // (kept above for files with findings); rule+path entries need only
+  // the finding's type and file. The parsed state and the HEAD counts
+  // ride the HEAD partial to assembleReport, which applies the path
+  // entries to history findings and merges the counts.
+  const allowlistState = parseAllowlistToState(allowlistContent);
+  if (allowlistState.present) {
+    const applied = applyAllowlist(headSecrets, allowlistState, (f) => findingContents.get(f.file));
+    headSecrets = applied.kept;
+    applied.countsByEntry.forEach((n, i) => {
+      allowlistState.entries[i].suppressed += n;
+    });
+    allowlistState.headSuppressed = applied.headSuppressed;
+  }
+
   // Frameworks + dependencies (Tier 1 + Tier 2) - priority order, so
   // the OSV query covers the same manifests run to run.
   const deps: Dependency[] = [];
@@ -1336,6 +1364,62 @@ export async function scanHead(
   frameworks.sort((a, b) => a.name.localeCompare(b.name));
   const unpinnedCount = dedupedDeps.filter((d) => d.direct && (!d.version || d.version === "*" || d.version.toLowerCase() === "latest")).length;
 
+  // Phase 22b: phantom deps (registry existence + first-release age)
+  // and pwned deps (curated compromised-release campaigns) run once
+  // on the same deduped dependency list, next to scanSupplyRisks.
+  // The phantom phase is network-bound and fail-open: when the
+  // registries cannot be reached at all, its findings stay empty
+  // and an info issue says the check was unavailable, mirroring
+  // osv-unavailable in assembleReport. A name cap or partial lookup
+  // failures get the same honest treatment, never silent guesses.
+  const phantomPwned = await scanPhantomPwned(files, dedupedDeps, { deadlineMs: options.deadlineMs ?? null });
+  const phantomPwnedNotes: PostureIssue[] = [];
+  if (phantomPwned.phantomUnavailable) {
+    phantomPwnedNotes.push({
+      id: "phantom-unavailable",
+      title: "Phantom dependency check unavailable",
+      severity: "info",
+      detail: "The package registries (registry.npmjs.org, pypi.org) could not be reached, so dependency names could not be checked for nonexistence or newness in this scan.",
+      fix: "Re-run the scan later.",
+      category: "supply",
+    });
+  } else {
+    if (phantomPwned.phantomCapped) {
+      phantomPwnedNotes.push({
+        id: "phantom-capped",
+        title: `Phantom check covered ${phantomPwned.phantomChecked} of ${phantomPwned.phantomTotal} dependency names`,
+        severity: "info",
+        detail: `Only the first ${phantomPwned.phantomChecked} of ${phantomPwned.phantomTotal} dependency names were checked against the registries in this scan, so names past that bound were not checked for nonexistence or newness.`,
+        fix: "No action needed unless a specific unchecked name is a concern.",
+        category: "supply",
+      });
+    }
+    if (phantomPwned.phantomLookupErrors > 0) {
+      phantomPwnedNotes.push({
+        id: "phantom-partial",
+        title: `Phantom check could not look up ${phantomPwned.phantomLookupErrors} ${phantomPwned.phantomLookupErrors === 1 ? "name" : "names"}`,
+        severity: "info",
+        detail: `${phantomPwned.phantomLookupErrors} ${phantomPwned.phantomLookupErrors === 1 ? "dependency name" : "dependency names"} could not be looked up on the registries, so they were treated as clean rather than flagged. The rest were checked normally.`,
+        fix: "Re-run the scan later to check the names that failed.",
+        category: "supply",
+      });
+    }
+  }
+
+  // Phase 22b (previous lockfile): the depdrift install-script rule
+  // only fires for packages that are new relative to the previous
+  // lockfile, so the fetch runs only when a retained HEAD lockfile
+  // actually has an install-script entry; every other scan pays
+  // nothing for it. Git first (a depth-2 shallow clone over the git
+  // protocol, no REST quota), API fallback when the git path cannot
+  // answer (see fetchPrevLockContent in history.ts). Any failure
+  // returns null and the rule stays dormant, exactly as before this
+  // plumbing: the fetch can never fail the scan.
+  let prevLockContent: string | null = null;
+  if (lockfileHasInstallScript(files)) {
+    prevLockContent = await fetchPrevLockContent(owner, repo, branch, headSha, { deadlineMs: options.deadlineMs });
+  }
+
   return {
     owner,
     repo,
@@ -1352,10 +1436,15 @@ export async function scanHead(
     // code and CI risks, and supply-chain risks (typosquatting,
     // lockfile drift, git deps, submodules) run once on the retained
     // files with the deduped dependency list. The install-script rule
-    // needs a previous lockfile to know what is newly added, so
-    // prevLockContent is null until that plumbing exists; the rule
-    // stays dormant rather than noisy.
-    posture: [...buildPosture(files), ...headCodeRisks, ...headCiRisks, ...headWorkflowRisks, ...scanSupplyRisks(files, dedupedDeps, null)],
+    // takes the previous lockfile fetched above (Phase 22b, previous
+    // lockfile): null when no HEAD lockfile has an install-script
+    // entry or the fetch failed, in which case the rule stays
+    // dormant rather than noisy, and the known-empty lockfile when
+    // HEAD is the root commit or the parent has no lockfile, in
+    // which case every install-script package in HEAD is new.
+    // Phase 22b appends the phantom and pwned findings (computed
+    // above) plus their honest-coverage info notes.
+    posture: [...buildPosture(files), ...headCodeRisks, ...headCiRisks, ...headWorkflowRisks, ...scanSupplyRisks(files, dedupedDeps, prevLockContent), ...phantomPwned.issues, ...phantomPwnedNotes],
     unpinnedCount,
     // Phase 15 (worker D): optimistic "git" - the git history path
     // is bounded while it runs, and the chunked driver flips the
@@ -1364,6 +1453,9 @@ export async function scanHead(
     // it are streaming bounds now.
     historyMethod: "git",
     retainedIncomplete,
+    // Phase 22b allowlist: the parsed file plus the HEAD suppression
+    // counts, so assembleReport can finish the job on history findings.
+    allowlist: allowlistState,
   };
 }
 
@@ -1397,12 +1489,37 @@ export async function assembleReport(
   progress.commitsScanned = history.commitsScanned;
   const emit = () => options.onProgress?.({ ...progress });
 
-  const dedupedSecrets = dedupeSecrets([...head.secrets, ...history.findings]);
+  let dedupedSecrets = dedupeSecrets([...head.secrets, ...history.findings]);
   // Phase 10: every finding in the finished report carries a triage
   // annotation - history findings triaged at creation already have
   // one; anything that arrived without one (an older client/cursor)
   // gets a path+detector-only annotation here, never a missing one.
   ensureTriage(dedupedSecrets);
+  // Phase 22b allowlist (history): HEAD findings were already
+  // suppressed in scanHead, so what is left to suppress here are
+  // history findings. Digest and pattern entries cannot match them -
+  // the raw value is only available while the file content is in
+  // hand, and the history walk is done - so only rule+path entries
+  // apply, plus the tip-commit extension (a digest/pattern-suppressed
+  // value re-appearing as a finding from the HEAD commit itself).
+  // Suppression happens BEFORE computeScore below, so a suppressed
+  // finding deducts nothing. A HEAD partial from an older client has
+  // no allowlist state; that reads as "no allowlist file".
+  const allowlistState = head.allowlist ?? emptyAllowlistState();
+  let allowlistReport = toAllowlistReport(allowlistState);
+  if (allowlistState.present) {
+    const pathApplied = applyPathEntries(dedupedSecrets, allowlistState.entries);
+    const tipApplied = applyTipCommitSuppression(pathApplied.kept, head.headSha, allowlistState.headSuppressed ?? []);
+    dedupedSecrets = tipApplied.kept;
+    const merged = allowlistState.entries.map((e) => ({ ...e }));
+    pathApplied.countsByEntry.forEach((n, i) => {
+      merged[i].suppressed += n;
+    });
+    tipApplied.countsByEntry.forEach((n, i) => {
+      merged[i].suppressed += n;
+    });
+    allowlistReport = toAllowlistReport({ ...allowlistState, entries: merged });
+  }
   const { vulnerabilities, unavailable: osvUnavailable, detailCapped, depsChecked, depsQueryable } = await checkDependencies(head.dependencies, {
     queryBudgetMs: options.osv?.queryBudgetMs ?? null,
     detailBudgetMs: options.osv?.detailBudgetMs ?? null,
@@ -1453,6 +1570,8 @@ export async function assembleReport(
   if (head.retainedIncomplete) {
     limits.push("Some config files could not be kept in memory during the current-files download, so framework detection may be incomplete - every file was still checked for leaked secrets.");
   }
+  const allowlistLine = allowlistLimitsLine(allowlistReport);
+  if (allowlistLine) limits.push(allowlistLine);
   if (!history.ok) {
     limits.push(`History incomplete: ${history.commitsScanned} newest commit${history.commitsScanned === 1 ? "" : "s"} checked - older commits were not checked in this report.`);
   }
@@ -1494,6 +1613,7 @@ export async function assembleReport(
     dependencies: head.dependencies,
     vulnerabilities,
     posture,
+    allowlist: allowlistReport,
   };
   return full;
 }

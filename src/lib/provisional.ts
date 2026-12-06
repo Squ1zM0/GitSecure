@@ -10,7 +10,8 @@
 // plain English next to it. It is never presented as finished.
 
 import { computeScore, plainSummary } from "./score";
-import type { FullReport, HeadPartial, SecretFinding } from "./types";
+import { allowlistLimitsLine, applyPathEntries, applyTipCommitSuppression, emptyAllowlistState, toAllowlistReport } from "./allowlist-report";
+import type { AllowlistReport, FullReport, HeadPartial, SecretFinding } from "./types";
 
 function dedupe(secrets: SecretFinding[]): SecretFinding[] {
   const seen = new Set<string>();
@@ -28,7 +29,31 @@ export function buildProvisionalReport(
   historyScanned: number,
   historyComplete: boolean,
 ): FullReport {
-  const secrets = dedupe([...head.secrets, ...historyFindings]);
+  const mergedSecrets = dedupe([...head.secrets, ...historyFindings]);
+  // Phase 22b allowlist (provisional): HEAD findings were already
+  // suppressed in scanHead. Rule+path entries and the tip-commit
+  // extension apply to the accumulated history findings here too, so
+  // the provisional list agrees with the finished report on those;
+  // digest and pattern entries cannot match history findings (the raw
+  // value is not available here - same boundary as assembleReport).
+  // This stays client-safe: only the path/tip helpers from
+  // allowlist-report.ts, no node:crypto.
+  const allowlistState = head.allowlist ?? emptyAllowlistState();
+  let allowlistReport: AllowlistReport = toAllowlistReport(allowlistState);
+  let secrets = mergedSecrets;
+  if (allowlistState.present) {
+    const pathApplied = applyPathEntries(mergedSecrets, allowlistState.entries);
+    const tipApplied = applyTipCommitSuppression(pathApplied.kept, head.headSha, allowlistState.headSuppressed ?? []);
+    secrets = tipApplied.kept;
+    const merged = allowlistState.entries.map((e) => ({ ...e }));
+    pathApplied.countsByEntry.forEach((n, i) => {
+      merged[i].suppressed += n;
+    });
+    tipApplied.countsByEntry.forEach((n, i) => {
+      merged[i].suppressed += n;
+    });
+    allowlistReport = toAllowlistReport({ ...allowlistState, entries: merged });
+  }
   // Phase 10: HEAD findings are triaged in scanHead and history
   // findings at creation, so the provisional report already carries
   // the annotations - no import of the (server-only, node:crypto)
@@ -65,6 +90,8 @@ export function buildProvisionalReport(
   if (head.tarballFallback) {
     limits.push("Tarball download was unavailable, so files were fetched one by one instead - same files, just slower.");
   }
+  const allowlistLine = allowlistLimitsLine(allowlistReport);
+  if (allowlistLine) limits.push(allowlistLine);
   return {
     kind: "full",
     repo: head.repo,
@@ -102,6 +129,7 @@ export function buildProvisionalReport(
     dependencies: head.dependencies,
     vulnerabilities: [],
     posture: head.posture,
+    allowlist: allowlistReport,
     provisional: true,
   };
 }

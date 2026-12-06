@@ -523,6 +523,20 @@ function lockEntriesMissingIntegrity(content: string): string[] {
   return missing;
 }
 
+/** True when any retained package-lock.json has an entry with an
+ *  install script. The install-script rule in scanSupplyRisks can
+ *  only fire when such an entry exists, so scanHead uses this as
+ *  the gate for fetching the previous lockfile: repos without one
+ *  pay no extra fetch at all. */
+export function lockfileHasInstallScript(files: Map<string, string>): boolean {
+  for (const [path, content] of files) {
+    if (baseOf(path) !== "package-lock.json") continue;
+    const entries = parsePackageLockEntries(content);
+    if (entries !== null && entries.some((e) => e.hasInstallScript)) return true;
+  }
+  return false;
+}
+
 /** Direct references (`name @ <url>`) in a requirements.txt or in
  *  the quoted dependency strings of a pyproject.toml. PEP 508 only;
  *  plain version pins carry no source and are not returned. The

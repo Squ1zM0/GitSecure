@@ -42,7 +42,7 @@ function check(name: string, ok: boolean, extra = "") {
 const ANTHROPIC = "sk-ant-api03-" + "K".repeat(25);
 const GOOGLE = "AIza" + "K".repeat(35);
 const NPM = "npm_" + "N".repeat(36);
-const PYPI = "pypi-" + "P".repeat(24);
+const PYPI = "pypi-AgEIcHlwaS5vcmc" + "P".repeat(50);
 const SENDGRID = "SG." + "S".repeat(22) + "." + "S".repeat(43);
 const TELEGRAM = "123456789:" + "T".repeat(35);
 const HF = "hf_" + "H".repeat(34);
@@ -82,7 +82,7 @@ const negativeContent = [
   `const SHORT_SG = "SG.${"S".repeat(5)}";`,
   `const SHORT_TELEGRAM = "123456789:${"T".repeat(10)}";`,
   `const SHORT_HF = "hf_${"H".repeat(10)}";`,
-  `const SHORT_PYPI = "pypi-${"P".repeat(5)}";`,
+  `const SHORT_PYPI = "pypi-AgEIcHlwaS5vcmc${"P".repeat(49)}";`,
   `const SHORT_GITLAB = "glpat-${"G".repeat(5)}";`,
   `aws_secret_access_key = "short"`,
   // No word boundary before AIza: a longer identifier ending in it.

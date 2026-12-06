@@ -118,6 +118,74 @@ export interface PostureIssue {
   line?: number;
 }
 
+/** Phase 22b allowlist: one validated entry from
+ *  `.gitsecure-allowlist.json`. `suppressed` is the scan-time count of
+ *  findings this entry removed (HEAD scan first, history merged in
+ *  assembleReport). `sha256` is the full digest - it is public repo
+ *  content, but the report only ever shows its first 12 characters
+ *  (see AllowlistAppliedEntry). */
+export type AllowlistEntryKind = "digest" | "path" | "pattern";
+export interface AllowlistEntryState {
+  rule: string;
+  kind: AllowlistEntryKind;
+  sha256?: string;
+  path?: string;
+  pattern?: string;
+  reason: string;
+  suppressed: number;
+}
+
+/** Phase 22b: a finding a digest or pattern entry suppressed at HEAD,
+ *  by identity. Used by the tip-commit extension: the same value
+ *  re-appearing as a history finding from the HEAD commit itself is
+ *  the same matched text, so it is suppressed under the same entry. */
+export interface AllowlistHeadSuppressedKey {
+  entry: number;
+  type: string;
+  file: string;
+  line: number;
+  fragment: string;
+}
+
+/** Phase 22b allowlist: the scan-time state, carried on the HEAD
+ *  partial so assembleReport can apply the path entries to history
+ *  findings and merge the counts. `present` is false only when the
+ *  file does not exist; a malformed file is present with zero entries
+ *  and a note. */
+export interface AllowlistState {
+  present: boolean;
+  entries: AllowlistEntryState[];
+  notes: string[];
+  headSuppressed: AllowlistHeadSuppressedKey[];
+}
+
+/** Phase 22b allowlist: one entry as the report shows it. The digest
+ *  is a 12-character prefix only - never the full digest - so the
+ *  report says which entry applied without becoming a second copy of
+ *  the digests. */
+export interface AllowlistAppliedEntry {
+  rule: string;
+  kind: AllowlistEntryKind;
+  digestPrefix?: string;
+  path?: string;
+  pattern?: string;
+  reason: string;
+  suppressed: number;
+}
+
+/** Phase 22b allowlist: the report field. Always present on a report
+ *  this build produces; `present` is false when the repo has no
+ *  allowlist file. When a file exists, the section is always present
+ *  even if zero entries applied - the report shows what was allowed
+ *  and why, so the allowlist can never silently hide findings. */
+export interface AllowlistReport {
+  present: boolean;
+  file: string;
+  entries: AllowlistAppliedEntry[];
+  suppressedTotal: number;
+  notes: string[];
+}
+
 export interface ReportCounts {
   secrets: number;
   /** Phase 10: of counts.secrets, how many triaged as likely-test-key.
@@ -154,6 +222,13 @@ export interface HeadPartial {
   dependencies: Dependency[];
   posture: PostureIssue[];
   unpinnedCount: number;
+  /** Phase 22b allowlist: the parsed `.gitsecure-allowlist.json` plus
+   *  how many HEAD findings each entry suppressed. Carried through
+   *  the chunked driver (plain JSON) so assembleReport can apply the
+   *  path entries to history findings and merge the counts. Absent on
+   *  HEAD partials built by an older client - assembleReport and the
+   *  provisional report read it defensively. */
+  allowlist: AllowlistState;
   /** Which history path the scan starts on: "git" (git protocol).
    *  The chunked driver flips the cursor to "api" if the git path
    *  fails (e.g. a history pack too large to clone). Phase 15
@@ -192,6 +267,12 @@ export interface FullReport {
   dependencies: Dependency[];
   vulnerabilities: Vulnerability[];
   posture: PostureIssue[];
+  /** Phase 22b allowlist: what was allowed and why - the applied
+   *  entries with their reasons and suppressed counts, plus any notes
+   *  about ignored entries or a malformed file. Always present on a
+   *  report this build produces; `present` is false when the repo has
+   *  no allowlist file. */
+  allowlist: AllowlistReport;
   /** Phase 9: true on the provisional report the page shows while
    *  history / dependency checks are still streaming in - the score
    *  counts HEAD secrets + posture only and will change when the rest

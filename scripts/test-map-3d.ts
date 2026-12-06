@@ -14,13 +14,34 @@
 
 import { readFileSync } from "node:fs";
 import {
+  MAP3D_CAMERA_DAMPING_FACTOR,
+  MAP3D_CAMERA_DISTANCE_SCALE,
+  MAP3D_CAMERA_FAR,
+  MAP3D_CAMERA_FRAMING_DIRECTION,
+  MAP3D_CAMERA_MAX_DISTANCE,
+  MAP3D_CAMERA_MAX_POLAR_ANGLE,
+  MAP3D_CAMERA_MAX_POLAR_ANGLE_PARKED,
+  MAP3D_CAMERA_MIN_DISTANCE,
+  MAP3D_CAMERA_NEAR,
+  MAP3D_CAMERA_ROTATE_SPEED,
+  MAP3D_ENV_BACKGROUND_CSS,
+  MAP3D_ENV_BACKGROUND_HEX,
+  MAP3D_FOG,
+  MAP3D_FOV_DEGREES,
+  MAP3D_GRID,
   MAP3D_HEIGHTS,
   MAP3D_PICK_THRESHOLD_PX,
+  MAP3D_TAP_MAX_MS,
+  MAP3D_TAP_MOVE_THRESHOLD_PX,
   boundingSphere,
+  cameraFitDistance,
+  cameraTarget,
   centroid,
   clampDistance,
   clampPolar,
+  defaultCameraDistance,
   faceNodeAzimuth,
+  framingCameraPosition,
   initialCameraDistance,
   liftPositions,
   liftTo3D,
@@ -32,6 +53,7 @@ import {
   sectorAngle,
   sectorRadius,
   shortestAngleDelta,
+  worldBounds,
   cappedSlice,
   neighboursOf,
   traverseBack,
@@ -280,6 +302,125 @@ check("Placeholders: fixture findings use __SECRET_n__ names", self.includes("__
 // The em dash is spelled as a unicode escape so the literal never
 // appears in this file (the check below reads the file itself).
 check("No em dashes in this file", !self.includes("\u2014"));
+
+// --- 12. Environment: solid background, fog and floor grid match
+// the vocal booth 3-D viewer exactly (Dec 5, 2026) ---
+check("env: background is solid #17222b", MAP3D_ENV_BACKGROUND_HEX === 0x17222b && MAP3D_ENV_BACKGROUND_CSS === "#17222b");
+check(
+  "env: fog matches the background colour, near 380, far 20000",
+  MAP3D_FOG.color === 0x17222b && MAP3D_FOG.near === 380 && MAP3D_FOG.far === 20000,
+);
+check(
+  "env: grid is 220 units, 55 divisions (4-unit cells)",
+  MAP3D_GRID.size === 220 && MAP3D_GRID.divisions === 55,
+);
+check(
+  "env: grid colours are centre #5a6672, grid #2e343b",
+  MAP3D_GRID.centerColor === 0x5a6672 && MAP3D_GRID.gridColor === 0x2e343b,
+);
+check(
+  "env: grid sits at y = -1.12, transparent at opacity 0.32",
+  MAP3D_GRID.y === -1.12 && MAP3D_GRID.opacity === 0.32,
+);
+check(
+  "env: the container rule carries the solid background",
+  readFileSync(new URL("../src/app/globals.css", import.meta.url).pathname, "utf8").includes("background: #17222b"),
+);
+const map3dSrc = readFileSync(new URL("../src/components/Map3D.tsx", import.meta.url).pathname, "utf8");
+check("env: the scene sets fog from MAP3D_FOG", map3dSrc.includes("scene.fog = new THREE.Fog(MAP3D_FOG.color, MAP3D_FOG.near, MAP3D_FOG.far)"));
+check("env: the scene builds the grid from MAP3D_GRID", map3dSrc.includes("new THREE.GridHelper(MAP3D_GRID.size, MAP3D_GRID.divisions, MAP3D_GRID.centerColor, MAP3D_GRID.gridColor)"));
+check("env: the renderer stays transparent (alpha, no scene.background set)", map3dSrc.includes("alpha: true") && !map3dSrc.includes("scene.background ="));
+
+// --- 13. Orbit camera (Unistrut builder spec, Dec 6, 2026) ---
+// One OrbitControls instance orbits the PerspectiveCamera around
+// controls.target. Values are the builder's, scaled to the map's
+// world units where they are distances (see the scaling comment
+// in map-3d.ts): builder bracket span 32 in, map world 480
+// units, 15x.
+check("camera: field of view is 42 deg", MAP3D_FOV_DEGREES === 42);
+check("camera: near plane is 0.1", MAP3D_CAMERA_NEAR === 0.1);
+check(
+  "camera: far plane is the builder 500 scaled 15x (literal 500 would clip the structure at fit distance)",
+  MAP3D_CAMERA_FAR === 7500 && MAP3D_CAMERA_FAR === 500 * MAP3D_CAMERA_DISTANCE_SCALE,
+);
+check("camera: damping factor is 0.08", MAP3D_CAMERA_DAMPING_FACTOR === 0.08);
+check("camera: rotate speed is 0.5", MAP3D_CAMERA_ROTATE_SPEED === 0.5);
+check("camera: polar cap is 99 deg (0.55 PI)", approx(MAP3D_CAMERA_MAX_POLAR_ANGLE, Math.PI * 0.55));
+check("camera: parked polar cap is 0.98 PI", approx(MAP3D_CAMERA_MAX_POLAR_ANGLE_PARKED, Math.PI * 0.98));
+check(
+  "camera: framing direction is (0.75, 0.55, 0.85)",
+  MAP3D_CAMERA_FRAMING_DIRECTION.x === 0.75 && MAP3D_CAMERA_FRAMING_DIRECTION.y === 0.55 && MAP3D_CAMERA_FRAMING_DIRECTION.z === 0.85,
+);
+check("camera: distance scale is 15x (480-unit world vs 32 in bracket)", MAP3D_CAMERA_DISTANCE_SCALE === 15);
+check(
+  "camera: dolly limits are the builder 8/160 scaled 15x",
+  MAP3D_CAMERA_MIN_DISTANCE === 120 && MAP3D_CAMERA_MAX_DISTANCE === 2400,
+);
+check(
+  "camera: dolly limits bracket the fit distance (close to one node, out to the whole structure)",
+  MAP3D_CAMERA_MIN_DISTANCE < 700 && MAP3D_CAMERA_MAX_DISTANCE > 700,
+);
+check("camera: tap threshold is 8 px / 700 ms", MAP3D_TAP_MOVE_THRESHOLD_PX === 8 && MAP3D_TAP_MAX_MS === 700);
+check(
+  "camera: target is the bounds centre in x/z and min-y + 0.45 * height in y",
+  (() => {
+    const t = cameraTarget([...lifted.values()]);
+    const b = worldBounds([...lifted.values()]);
+    return (
+      approx(t.x, (b.min.x + b.max.x) / 2) &&
+      approx(t.z, (b.min.z + b.max.z) / 2) &&
+      approx(t.y, b.min.y + 0.45 * (b.max.y - b.min.y))
+    );
+  })(),
+);
+check(
+  "camera: target y is -4.5 when node heights span -45 to +45",
+  approx(cameraTarget([...lifted.values()]).y, -4.5),
+);
+check("camera: target of an empty set is the origin", cameraTarget([]).x === 0 && cameraTarget([]).y === 0 && cameraTarget([]).z === 0);
+check(
+  "camera: fit distance fits the sphere to the narrower field (portrait needs more)",
+  approx(cameraFitDistance(200, 42, 1), (200 / Math.sin((21 * Math.PI) / 180)) * 1.04, 1e-6) &&
+    cameraFitDistance(200, 42, 0.5) > cameraFitDistance(200, 42, 1),
+);
+check(
+  "camera: default distance is max(maxDim * 1.55 + 10, fit distance)",
+  defaultCameraDistance(100, 450, 42, 1) === 450 * 1.55 + 10 &&
+    approx(defaultCameraDistance(400, 100, 42, 1), cameraFitDistance(400, 42, 1)),
+);
+check(
+  "camera: framing position sits on the normalised direction at the distance",
+  (() => {
+    const p = framingCameraPosition({ x: 0, y: 0, z: 0 }, 100);
+    const len = Math.hypot(0.75, 0.55, 0.85);
+    return approx(Math.hypot(p.x, p.y, p.z), 100) && approx(p.x, (0.75 / len) * 100) && approx(p.y, (0.55 / len) * 100) && approx(p.z, (0.85 / len) * 100);
+  })(),
+);
+check("camera: the component imports OrbitControls from three examples", map3dSrc.includes('from "three/examples/jsm/controls/OrbitControls.js"'));
+check("camera: the component constructs one OrbitControls on the renderer canvas", map3dSrc.includes("new OrbitControls(camera, renderer.domElement)"));
+check(
+  "camera: damping, rotate speed, dolly limits and polar cap come from the constants",
+  map3dSrc.includes("controls.dampingFactor = MAP3D_CAMERA_DAMPING_FACTOR") &&
+    map3dSrc.includes("controls.rotateSpeed = MAP3D_CAMERA_ROTATE_SPEED") &&
+    map3dSrc.includes("controls.minDistance = MAP3D_CAMERA_MIN_DISTANCE") &&
+    map3dSrc.includes("controls.maxDistance = MAP3D_CAMERA_MAX_DISTANCE") &&
+    map3dSrc.includes("controls.maxPolarAngle =") &&
+    map3dSrc.includes("MAP3D_CAMERA_MAX_POLAR_ANGLE_PARKED"),
+);
+check(
+  "camera: no OrbitControls default is overridden (no enablePan/enableZoom/zoomSpeed/panSpeed/mouseButtons/touches/autoRotate/screenSpacePanning)",
+  !/controls\.(enablePan|enableZoom|zoomSpeed|panSpeed|mouseButtons|touches|autoRotate|screenSpacePanning)\s*=/.test(map3dSrc),
+);
+check("camera: controls.update() runs every animation frame (damping glide)", map3dSrc.includes("controls.update()") && map3dSrc.includes("requestAnimationFrame(tick)"));
+check("camera: the canvas has touch-action none", map3dSrc.includes('style.touchAction = "none"') && readFileSync(new URL("../src/app/globals.css", import.meta.url).pathname, "utf8").includes(".map-plane canvas { display: block; width: 100%; height: 100%; touch-action: none; }"));
+check("camera: the camera uses fov 42, near and far from the constants", map3dSrc.includes("new THREE.PerspectiveCamera(MAP3D_FOV_DEGREES, width / height, MAP3D_CAMERA_NEAR, MAP3D_CAMERA_FAR)"));
+check("camera: framing comes from the target and distance formula", map3dSrc.includes("framingCameraPosition(target, distance, MAP3D_CAMERA_FRAMING_DIRECTION)"));
+check("camera: no zoom buttons remain (wheel/pinch dolly only, Reset view stays)", !map3dSrc.includes("Zoom in") && !map3dSrc.includes("Zoom out") && map3dSrc.includes("Reset view"));
+check("camera: no custom orbit math remains in the component", !map3dSrc.includes("orbitFromSwipe(") && !map3dSrc.includes("orbitToCamera(") && !map3dSrc.includes("lerpOrbit(") && !map3dSrc.includes("clampDistance("));
+check("camera: tap uses the 8 px / 700 ms threshold", map3dSrc.includes("MAP3D_TAP_MOVE_THRESHOLD_PX") && map3dSrc.includes("MAP3D_TAP_MAX_MS"));
+check("camera: a hold-menu hook is documented where controls would be disabled", map3dSrc.includes("HOLD-MENU HOOK") && map3dSrc.includes("controlsRef.current.enabled = false"));
+check("camera: the fit radius is measured from the orbit target, not the node-mean centroid", map3dSrc.includes("Math.hypot(p.x - pivot.x, p.y - pivot.y, p.z - pivot.z)"));
+check("camera: the parked polar cap restores on deselect", map3dSrc.includes("MAP3D_CAMERA_MAX_POLAR_ANGLE_PARKED") && map3dSrc.includes("MAP3D_CAMERA_MAX_POLAR_ANGLE"));
 
 console.log(failures === 0 ? `\nPASS ${total}/${total}` : `\n${failures} test(s) FAILED out of ${total}.`);
 process.exit(failures === 0 ? 0 : 1);
