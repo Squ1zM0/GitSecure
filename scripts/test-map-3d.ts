@@ -422,5 +422,85 @@ check("camera: a hold-menu hook is documented where controls would be disabled",
 check("camera: the fit radius is measured from the orbit target, not the node-mean centroid", map3dSrc.includes("Math.hypot(p.x - pivot.x, p.y - pivot.y, p.z - pivot.z)"));
 check("camera: the parked polar cap restores on deselect", map3dSrc.includes("MAP3D_CAMERA_MAX_POLAR_ANGLE_PARKED") && map3dSrc.includes("MAP3D_CAMERA_MAX_POLAR_ANGLE"));
 
+// --- 14. Scroll trap and full screen (Dec 6, 2026, Freddy) ---
+// A swipe inside the plane must never move the page, and the
+// plane carries a low-key full screen button that Esc exits.
+// iPhone Safari has no element Full Screen API (requestFullscreen
+// does not exist on a div, document.fullscreenEnabled is false,
+// video only), so the button must fall back to a CSS full screen
+// there, or it would be a silent no-op on the phone he checks
+// the map on.
+const globalsCss = readFileSync(new URL("../src/app/globals.css", import.meta.url).pathname, "utf8");
+check(
+  "scroll: the plane traps touchmove and wheel with non-passive listeners that preventDefault and stopPropagation",
+  map3dSrc.includes('el.addEventListener("touchmove", trap, { passive: false })') &&
+    map3dSrc.includes('el.addEventListener("wheel", trap, { passive: false })') &&
+    map3dSrc.includes("e.preventDefault();") &&
+    map3dSrc.includes("e.stopPropagation();"),
+);
+check(
+  "scroll: the trap listeners are removed on cleanup",
+  map3dSrc.includes('el.removeEventListener("touchmove", trap)') && map3dSrc.includes('el.removeEventListener("wheel", trap)'),
+);
+check(
+  "scroll: the plane rule carries overscroll-behavior contain so a swipe at a cap cannot chain into a page scroll",
+  globalsCss.includes("overscroll-behavior: contain"),
+);
+check(
+  "scroll: touch-action none is still set on the plane and the canvas",
+  map3dSrc.includes('style={{ touchAction: "none", position: "relative" }}') &&
+    globalsCss.includes(".map-plane canvas { display: block; width: 100%; height: 100%; touch-action: none; }"),
+);
+check(
+  "fullscreen: a low-key button sits inside the plane with a Full screen / Exit full screen label",
+  map3dSrc.includes('className="map-fullscreen-btn"') &&
+    map3dSrc.includes('aria-label={isFullscreen ? "Exit full screen" : "Full screen"}') &&
+    map3dSrc.includes('aria-pressed={isFullscreen}'),
+);
+check(
+  "fullscreen: the button stops pointer events so tapping it never selects or deselects a node",
+  map3dSrc.includes("onPointerDown={(e) => e.stopPropagation()}") &&
+    map3dSrc.includes("onPointerUp={(e) => e.stopPropagation()}"),
+);
+check(
+  "fullscreen: native requestFullscreen is tried first, with the webkit prefix for older Safari",
+  map3dSrc.includes("requestFullscreen") && map3dSrc.includes("webkitRequestFullscreen"),
+);
+check(
+  "fullscreen: a rejected native request falls back to the CSS full screen instead of doing nothing",
+  map3dSrc.includes(".catch(() => setFallbackFullscreen(true))"),
+);
+check(
+  "fullscreen: the fallback is a fixed full-viewport plane at 100dvh with the page scroll locked",
+  globalsCss.includes(".map-plane.map-fullscreen-fallback { position: fixed; inset: 0; z-index: 1000; height: 100dvh; width: 100vw;") &&
+    map3dSrc.includes('document.body.style.overflow = "hidden"'),
+);
+check(
+  "fullscreen: native :fullscreen fills the screen in CSS too",
+  globalsCss.includes(".map-plane:fullscreen { height: 100%; width: 100%; border: none; border-radius: 0; }"),
+);
+check(
+  "fullscreen: Esc exits full screen before deselecting, and the fallback listens for Esc at the document level",
+  map3dSrc.includes("if (isFullscreen) {") &&
+    map3dSrc.includes("exitFullscreen();") &&
+    map3dSrc.includes('document.addEventListener("keydown", onKey, true)'),
+);
+check(
+  "fullscreen: native fullscreenchange keeps the button label in sync when Esc exits native full screen",
+  map3dSrc.includes('document.addEventListener("fullscreenchange", onChange)') &&
+    map3dSrc.includes("document.fullscreenElement === planeRef.current"),
+);
+check(
+  "fullscreen: the button is low-key (translucent dark, quiet at rest) with a 44 px tap target",
+  globalsCss.includes("background: rgba(23, 34, 43, 0.55)") &&
+    globalsCss.includes("opacity: 0.55") &&
+    globalsCss.includes(".map-fullscreen-btn { position: absolute; top: 10px; right: 10px; z-index: 5;") &&
+    globalsCss.includes("width: 44px; height: 44px; min-height: 44px;"),
+);
+check(
+  "fullscreen: the hint tells the user swiping never scrolls the page and Esc leaves full screen",
+  map3dSrc.includes("Swiping inside the map never scrolls the page.") && map3dSrc.includes("Esc to deselect or to leave full screen."),
+);
+
 console.log(failures === 0 ? `\nPASS ${total}/${total}` : `\n${failures} test(s) FAILED out of ${total}.`);
 process.exit(failures === 0 ? 0 : 1);

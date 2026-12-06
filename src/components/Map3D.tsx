@@ -27,6 +27,29 @@
 // pointer handlers carry a commented hook where a future hold
 // menu would set controls.enabled = false while it is open.
 //
+// SCROLL TRAP (Dec 6, 2026, Freddy): a swipe inside the plane
+// must never move the page. touch-action none alone was not
+// enough on his phone, so the plane also carries non-passive
+// touchmove and wheel listeners that preventDefault and
+// stopPropagation (see the scroll-trap effect), and the plane
+// rule carries overscroll-behavior contain, so a swipe that
+// reaches a polar cap or a dolly limit still cannot chain into
+// a page scroll. The listeners sit on the plane in the bubble
+// phase, after OrbitControls has already read the gesture off
+// the canvas, so trapping the page scroll never eats the orbit.
+//
+// FULL SCREEN (Dec 6, 2026, Freddy): a low-key button in the
+// top-right corner of the plane toggles full screen, and Esc
+// exits it. Native element full screen is used where it exists
+// (desktop, Android, iPad); iPhone Safari has no element Full
+// Screen API at all (requestFullscreen does not exist on a div,
+// document.fullscreenEnabled is false, video only), so there
+// the button falls back to a CSS full screen: the plane pins
+// fixed over the whole viewport at 100dvh with the page scroll
+// locked behind it, and the same button or Esc exits it. A
+// native-only button would be a silent no-op on the phone he
+// checks the map on, so the fallback is the point, not a nicety.
+//
 // Dropped in 3-D, with the reason (see the design doc): node
 // dragging and pinning. In 3-D the node positions ARE the layout;
 // dragging a node would break the sector grouping, and pinning is
@@ -341,6 +364,12 @@ export function Map3D({
   // on the viewport aspect (portrait phones fit to the narrower
   // horizontal field). Starts at the server-render default.
   const [viewport, setViewport] = useState({ w: 640, h: 420 });
+  // Full screen: native element full screen where the browser
+  // has it, CSS fallback full screen where it does not (iPhone
+  // Safari, see the header comment). Either one sets isFullscreen.
+  const [nativeFullscreen, setNativeFullscreen] = useState(false);
+  const [fallbackFullscreen, setFallbackFullscreen] = useState(false);
+  const isFullscreen = nativeFullscreen || fallbackFullscreen;
 
   const planeRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<SceneHandle | null>(null);
@@ -387,6 +416,61 @@ export function Map3D({
     ro.observe(el);
     return () => ro.disconnect();
   }, [mounted]);
+  // Scroll trap: non-passive touchmove and wheel listeners on the
+  // plane that swallow the gesture for the page. They run in the
+  // bubble phase, after OrbitControls has already handled the same
+  // gesture on the canvas, so the orbit still works and only the
+  // page scroll is blocked. touch-action none is the first line of
+  // defence; this is the one that actually holds on iPhone Safari,
+  // where a vertical swipe at a polar cap or dolly limit used to
+  // chain into scrolling the page up and down.
+  useEffect(() => {
+    if (!mounted) return;
+    const el = planeRef.current;
+    if (!el) return;
+    const trap = (e: Event) => {
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    el.addEventListener("touchmove", trap, { passive: false });
+    el.addEventListener("wheel", trap, { passive: false });
+    return () => {
+      el.removeEventListener("touchmove", trap);
+      el.removeEventListener("wheel", trap);
+    };
+  }, [mounted]);
+  // Native full screen state: the browser fires fullscreenchange
+  // when Esc exits native full screen, so the button label follows
+  // without the component having to catch that Esc itself.
+  useEffect(() => {
+    const onChange = () => {
+      setNativeFullscreen(document.fullscreenElement === planeRef.current);
+    };
+    document.addEventListener("fullscreenchange", onChange);
+    document.addEventListener("webkitfullscreenchange", onChange);
+    return () => {
+      document.removeEventListener("fullscreenchange", onChange);
+      document.removeEventListener("webkitfullscreenchange", onChange);
+    };
+  }, []);
+  // Fallback full screen: Esc exits it even when focus sits on the
+  // button or elsewhere, and the page behind it cannot scroll.
+  useEffect(() => {
+    if (!fallbackFullscreen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setFallbackFullscreen(false);
+      }
+    };
+    document.addEventListener("keydown", onKey, true);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.removeEventListener("keydown", onKey, true);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [fallbackFullscreen]);
   useEffect(() => {
     showDetailRef.current = showDetail;
   }, [showDetail]);
@@ -769,6 +853,37 @@ export function Map3D({
     framedSigRef.current = nodeSig;
     applyFraming();
     resetRequestedRef.current = false;
+  };
+  // Full screen toggle. Native first (desktop, Android, iPad,
+  // with the webkit prefix for older Safari); if the element has
+  // no requestFullscreen at all, or the request rejects, fall
+  // back to the CSS full screen so the button always does
+  // something visible. iPhone Safari takes the fallback every
+  // time: it has no element Full Screen API, so a native-only
+  // button would silently do nothing on Freddy's phone.
+  const exitFullscreen = () => {
+    if (document.fullscreenElement) {
+      const exit = document.exitFullscreen ?? (document as unknown as { webkitExitFullscreen?: () => void }).webkitExitFullscreen;
+      if (exit) void exit.call(document);
+    }
+    setFallbackFullscreen(false);
+  };
+  const toggleFullscreen = () => {
+    if (isFullscreen) {
+      exitFullscreen();
+      return;
+    }
+    const el = planeRef.current;
+    if (!el) return;
+    const request = (el as unknown as { requestFullscreen?: () => Promise<void>; webkitRequestFullscreen?: () => void }).requestFullscreen ??
+      (el as unknown as { webkitRequestFullscreen?: () => void }).webkitRequestFullscreen;
+    if (!request || document.fullscreenEnabled === false) {
+      setFallbackFullscreen(true);
+      return;
+    }
+    Promise.resolve()
+      .then(() => request.call(el))
+      .catch(() => setFallbackFullscreen(true));
   };
   const goToCrumb = (index: number) => {
     const id = path[index];
@@ -1229,6 +1344,14 @@ export function Map3D({
   };
   const onPlaneKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Escape") {
+      // Full screen exits first: Esc in full screen means leave
+      // full screen, not deselect. Native full screen exits on
+      // Esc by itself and fires fullscreenchange; the fallback
+      // is exited here and by the document-level listener.
+      if (isFullscreen) {
+        exitFullscreen();
+        return;
+      }
       deselect();
     } else if (e.key === "0") {
       resetView();
@@ -1377,7 +1500,7 @@ export function Map3D({
         </label>
       </div>
       <div
-        className="map-plane"
+        className={fallbackFullscreen ? "map-plane map-fullscreen-fallback" : "map-plane"}
         ref={planeRef}
         tabIndex={0}
         role="group"
@@ -1390,9 +1513,38 @@ export function Map3D({
         style={{ touchAction: "none", position: "relative" }}
       >
         <p className="map-sr-summary">{srSummary}</p>
+        <button
+          type="button"
+          className="map-fullscreen-btn"
+          aria-label={isFullscreen ? "Exit full screen" : "Full screen"}
+          aria-pressed={isFullscreen}
+          title={isFullscreen ? "Exit full screen (Esc)" : "Full screen"}
+          onClick={(e) => {
+            e.stopPropagation();
+            toggleFullscreen();
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
+        >
+          {isFullscreen ? (
+            <svg width={16} height={16} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M2 6h4V2" />
+              <path d="M14 6h-4V2" />
+              <path d="M2 10h4v4" />
+              <path d="M14 10h-4v4" />
+            </svg>
+          ) : (
+            <svg width={16} height={16} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M2 6V2h4" />
+              <path d="M14 6V2h-4" />
+              <path d="M2 10v4h4" />
+              <path d="M14 10v4h-4" />
+            </svg>
+          )}
+        </button>
       </div>
       <p className="small map-hint">
-        Swipe to spin the map, pinch or scroll to zoom, tap a node to select it. Node captions, edge labels, and test connections appear as you zoom in, and always for the selected track. Press [ and ] to step between neighbours, 0 to reset the view, Esc to deselect.
+        Swipe to spin the map, pinch or scroll to zoom, tap a node to select it. Swiping inside the map never scrolls the page. Node captions, edge labels, and test connections appear as you zoom in, and always for the selected track. Press [ and ] to step between neighbours, 0 to reset the view, Esc to deselect or to leave full screen.
       </p>
       {categoriesPresent.length > 1 ? (
         <p className="small map-hint">Category buttons above the plane show or hide each category; the lists below never change.</p>
