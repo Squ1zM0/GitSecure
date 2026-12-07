@@ -14,7 +14,9 @@
 // for a small repo; the log-parse respects a short deadlineMs on a
 // synthetic large log; the walker matches git.log order + changes;
 // cursor backward compatibility and strict validation of the new zip
-// fields. The file checks itself for em dashes at the end.
+// fields; the wire accumulator is gzip compressed (zipAccumZ), so a
+// big-repo intermediate head fits the chunk request body. The file
+// checks itself for em dashes at the end.
 
 import { readFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -24,7 +26,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { deflateRawSync, gzipSync } from "node:zlib";
 import fs from "node:fs";
 import git from "isomorphic-git";
-import { scanHead, scanHeadZipBatch, predictHeadSeconds, headExceedsSafeBudget, ZIP_TRIGGER_BYTES, type HeadZipAccum, type ZipResumeState } from "../src/lib/scan";
+import { scanHead, scanHeadZipBatch, predictHeadSeconds, headAccumFromWire, headExceedsSafeBudget, ZIP_TRIGGER_BYTES, type HeadZipAccum, type ZipResumeState } from "../src/lib/scan";
 import type { HeadPartial } from "../src/lib/types";
 import { fetchZipCentralDirectory, probeZipRangeSupport, crc32 } from "../src/lib/zipball";
 import { encodeCursor, decodeCursor, initialHistoryCursor, type ScanCursorData } from "../src/lib/cursor";
@@ -325,9 +327,9 @@ async function main() {
         check("resume: final batch reports done", true);
         break;
       }
-      const acc = (result.head as unknown as { zipAccum?: HeadZipAccum }).zipAccum;
-      check(`resume: batch ${batches} carries an accumulator`, acc !== undefined);
-      if (acc === undefined) throw new Error("intermediate head without zipAccum");
+      const acc = headAccumFromWire((result.head as unknown as { zipAccumZ?: unknown; zipAccum?: unknown }).zipAccumZ ?? (result.head as unknown as { zipAccum?: unknown }).zipAccum ?? null);
+      check(`resume: batch ${batches} carries an accumulator`, acc !== null);
+      if (acc === null) throw new Error("intermediate head without a decodable zipAccumZ");
       const newPaths = acc.scannedPaths.slice(prevScannedLen);
       seenPaths.push(...newPaths);
       prevScannedLen = acc.scannedPaths.length;
@@ -343,7 +345,7 @@ async function main() {
     check("resume: intermediate + final batch counts sum to the fixture size", seenPaths.length + finalBatchScanned === FIXTURE_FILES.length, `${seenPaths.length} + ${finalBatchScanned}`);
     check("resume: per-batch scanned counts sum to the fixture size", scannedSum === FIXTURE_FILES.length, `${scannedSum}`);
     check("resume: final head counts all files", zipHead !== null && zipHead.filesScanned === FIXTURE_FILES.length && zipHead.filesTotal === FIXTURE_FILES.length, `scanned=${zipHead?.filesScanned} total=${zipHead?.filesTotal}`);
-    check("resume: final head carries no accumulator", zipHead !== null && (zipHead as unknown as { zipAccum?: unknown }).zipAccum === undefined);
+    check("resume: final head carries no accumulator", zipHead !== null && (zipHead as unknown as { zipAccum?: unknown; zipAccumZ?: unknown }).zipAccum === undefined && (zipHead as unknown as { zipAccumZ?: unknown }).zipAccumZ === undefined);
     console.log(`zip batch timings (ms): ${batchTimings.join(", ")}`);
 
     // --- Byte-identical HeadPartial: tarball path vs zip path ---

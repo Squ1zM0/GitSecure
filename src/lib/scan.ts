@@ -75,9 +75,8 @@
 // transport to the streaming reader. No secret values are stored or
 // logged - findings carry redacted fragments only (see secrets.ts / redact.ts).
 
-import { createGunzip } from "node:zlib";
+import { createGunzip, gunzipSync, gzipSync } from "node:zlib";
 import { Readable } from "node:stream";
-import { gunzipSync } from "node:zlib";
 import { checkDependencies } from "./osv";
 import { emptyProgress, type ScanProgress } from "./progress";
 import { scanHistory, resolveRemoteHead, fetchPrevLockContent, type HistoryScanResult } from "./history";
@@ -261,7 +260,8 @@ export interface ScanOptions {
   fetchRegistry?: RegistryFetcher;
   /** Phase 24 (tarball resume): the accumulated HEAD state from a
    *  previous timed-out head chunk (the intermediate head's
-   *  `headAccum` field), plus the file count it covers. The retry
+   *  `headAccumZ` field, decoded by the chunk driver), plus the
+   *  file count it covers. The retry
    *  re-downloads the tarball but skips the already-scanned entries
    *  and accumulates into the restored state. Both must agree
    *  (the accumulator's scannedCount equals resumeScanned) and the
@@ -1594,8 +1594,8 @@ export async function finishHeadScan(state: HeadScanState, options: ScanOptions 
 /** Accumulated zip-batch HEAD state, as plain JSON: everything an
  *  intermediate head must carry so the next batch can continue the
  *  scan and the final batch can run the post-pass. Carried inside
- *  the intermediate head object (extra `zipAccum` field), never in
- *  the cursor. */
+ *  the intermediate head object (extra `zipAccumZ` field, gzip
+ *  compressed - see headAccumToWire), never in the cursor. */
 export interface HeadZipAccum {
   files: Array<[string, string]>;
   findingContents: Array<[string, string]>;
@@ -1634,52 +1634,63 @@ export function headScanStateToZipAccum(state: HeadScanState): HeadZipAccum {
   };
 }
 
-/** Rebuild scan state from a carried accumulator. Returns null
- *  when the accumulator is missing or malformed - the caller then
- *  restarts the zip scan from batch 0 rather than trusting a
- *  half-written state. Strict, like decodeCursor: wrong types,
- *  negative counts, or a scannedPaths/scannedCount mismatch all
- *  fail closed. */
-export function headZipAccumToState(owner: string, repo: string, branch: string, headSha: string, accum: unknown): HeadScanState | null {
-  if (typeof accum !== "object" || accum === null || Array.isArray(accum)) return null;
-  const a = accum as Record<string, unknown>;
+/** Strict shape check for a carried accumulator (object form).
+ *  Wrong types, negative counts, or a scannedPaths/scannedCount
+ *  mismatch all fail closed, like decodeCursor. Shared by
+ *  headZipAccumToState (in-process object) and headAccumFromWire
+ *  (wire string or legacy object), so both forms are held to the
+ *  same bar. */
+export function isValidHeadZipAccum(value: unknown): value is HeadZipAccum {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const a = value as Record<string, unknown>;
   const isPairArray = (v: unknown): v is Array<[string, string]> =>
     Array.isArray(v) && v.every((p) => Array.isArray(p) && p.length === 2 && typeof p[0] === "string" && typeof p[1] === "string");
   const isFindingArray = (v: unknown): v is SecretFinding[] =>
     Array.isArray(v) && v.every((f) => typeof f === "object" && f !== null && typeof (f as SecretFinding).type === "string" && typeof (f as SecretFinding).file === "string");
   const isPostureArray = (v: unknown): v is PostureIssue[] =>
     Array.isArray(v) && v.every((f) => typeof f === "object" && f !== null && typeof (f as PostureIssue).id === "string");
-  if (!isPairArray(a.files) || !isPairArray(a.findingContents)) return null;
-  if (!Array.isArray(a.publicKeyIds) || a.publicKeyIds.some((s) => typeof s !== "string")) return null;
-  if (a.allowlistContent !== null && typeof a.allowlistContent !== "string") return null;
-  if (typeof a.scannedCount !== "number" || !Number.isInteger(a.scannedCount) || a.scannedCount < 0) return null;
-  if (!Array.isArray(a.scannedPaths) || a.scannedPaths.some((s) => typeof s !== "string")) return null;
-  if ((a.scannedPaths as string[]).length !== a.scannedCount) return null;
-  if (typeof a.retainedBytes !== "number" || !Number.isFinite(a.retainedBytes) || a.retainedBytes < 0) return null;
-  if (typeof a.retainedIncomplete !== "boolean") return null;
-  if (!isFindingArray(a.headSecrets) || !isPostureArray(a.headCodeRisks) || !isPostureArray(a.headCiRisks) || !isPostureArray(a.headWorkflowRisks)) return null;
+  if (!isPairArray(a.files) || !isPairArray(a.findingContents)) return false;
+  if (!Array.isArray(a.publicKeyIds) || a.publicKeyIds.some((s) => typeof s !== "string")) return false;
+  if (a.allowlistContent !== null && typeof a.allowlistContent !== "string") return false;
+  if (typeof a.scannedCount !== "number" || !Number.isInteger(a.scannedCount) || a.scannedCount < 0) return false;
+  if (!Array.isArray(a.scannedPaths) || a.scannedPaths.some((s) => typeof s !== "string")) return false;
+  if ((a.scannedPaths as string[]).length !== a.scannedCount) return false;
+  if (typeof a.retainedBytes !== "number" || !Number.isFinite(a.retainedBytes) || a.retainedBytes < 0) return false;
+  if (typeof a.retainedIncomplete !== "boolean") return false;
+  if (!isFindingArray(a.headSecrets) || !isPostureArray(a.headCodeRisks) || !isPostureArray(a.headCiRisks) || !isPostureArray(a.headWorkflowRisks)) return false;
+  return true;
+}
+
+/** Rebuild scan state from a carried accumulator. Returns null
+ *  when the accumulator is missing or malformed - the caller then
+ *  restarts the zip scan from batch 0 rather than trusting a
+ *  half-written state. Strict, like decodeCursor (see
+ *  isValidHeadZipAccum). */
+export function headZipAccumToState(owner: string, repo: string, branch: string, headSha: string, accum: unknown): HeadScanState | null {
+  if (!isValidHeadZipAccum(accum)) return null;
+  const a = accum;
   const state = createHeadScanState(owner, repo, branch, headSha, true);
   state.files = new Map(a.files);
   state.findingContents = new Map(a.findingContents);
-  state.repoPublicKeyIdentities = new Set(a.publicKeyIds as string[]);
-  state.allowlistContent = a.allowlistContent as string | null;
-  state.scannedCount = a.scannedCount as number;
-  state.scannedPaths = [...(a.scannedPaths as string[])];
-  state.retainedBytes = a.retainedBytes as number;
-  state.retainedIncomplete = a.retainedIncomplete as boolean;
+  state.repoPublicKeyIdentities = new Set(a.publicKeyIds);
+  state.allowlistContent = a.allowlistContent;
+  state.scannedCount = a.scannedCount;
+  state.scannedPaths = [...a.scannedPaths];
+  state.retainedBytes = a.retainedBytes;
+  state.retainedIncomplete = a.retainedIncomplete;
   // Copies, not aliases (see headScanStateToZipAccum): the restored
   // state accumulates into these arrays, and aliasing would mutate
   // the accumulator it was restored from.
-  state.headSecrets = [...(a.headSecrets as SecretFinding[])];
-  state.headCodeRisks = [...(a.headCodeRisks as PostureIssue[])];
-  state.headCiRisks = [...(a.headCiRisks as PostureIssue[])];
-  state.headWorkflowRisks = [...(a.headWorkflowRisks as PostureIssue[])];
+  state.headSecrets = [...a.headSecrets];
+  state.headCodeRisks = [...a.headCodeRisks];
+  state.headCiRisks = [...a.headCiRisks];
+  state.headWorkflowRisks = [...a.headWorkflowRisks];
   return state;
 }
 
 /** Phase 24 (tarball resume): the same accumulated state shape as
- *  HeadZipAccum, carried in the intermediate head's `headAccum`
- *  field instead of `zipAccum`. The tarball retry re-downloads the
+ *  HeadZipAccum, carried in the intermediate head's `headAccumZ`
+ *  field instead of `zipAccumZ`. The tarball retry re-downloads the
  *  archive (codeload ignores Range requests, so the zip transport
  *  cannot run live) but skips the entries the accumulator already
  *  covers, so both transports share one resume state shape and one
@@ -1687,6 +1698,62 @@ export function headZipAccumToState(owner: string, repo: string, branch: string,
 export type HeadResumeAccum = HeadZipAccum;
 export const headScanStateToResumeAccum = headScanStateToZipAccum;
 export const headResumeAccumToState = headZipAccumToState;
+
+/** Phase 24 follow-up (413 fix): the wire form of an accumulator.
+ *  A linux-scale intermediate head serialises to about 7 MB as
+ *  plain JSON (5 MB of retained contents under the wire cap plus
+ *  about 1.6 MB of scanned paths at 33,450 files), and the client
+ *  posts that head back to start the next chunk - past Vercel's
+ *  4.5 MB serverless request limit, so chunk 2 answered 413
+ *  FUNCTION_PAYLOAD_TOO_LARGE live while the 6.9 MB chunk-1
+ *  RESPONSE arrived fine (responses are not subject to that
+ *  request cap). The accumulator therefore rides the wire gzip
+ *  compressed and base64url encoded, in the intermediate head's
+ *  `headAccumZ` (tarball) or `zipAccumZ` (zip) field: the same
+ *  linux head compresses to about 1.4 MB, and a DefinitelyTyped
+ *  scale head to about 1.7 MB, both well under the limit with
+ *  margin. The logical content is unchanged - same fields, same
+ *  strict validation on decode - so a resumed scan finishes with
+ *  the identical report as before; only the encoding shrank.
+ *  The client never parses the blob: it holds the head opaquely
+ *  and posts it back, exactly as before. */
+export function headAccumToWire(accum: HeadZipAccum): string {
+  return Buffer.from(gzipSync(JSON.stringify(accum))).toString("base64url");
+}
+
+/** Bounds for a wire accumulator, so a hostile or corrupt blob
+ *  cannot force an unbounded allocation on decode: the largest
+ *  legitimate wire form is about 2.5 MB of base64url (a
+ *  DefinitelyTyped-scale head), so 16M input chars and 32 MB of
+ *  decompressed JSON are generous ceilings with no effect on real
+ *  scans. */
+export const HEAD_ACCUM_WIRE_MAX_CHARS = 16_000_000;
+export const HEAD_ACCUM_WIRE_MAX_BYTES = 32_000_000;
+
+/** Decode a wire accumulator. Accepts the current string form
+ *  (base64url gzip JSON, strictly validated after decode) and the
+ *  legacy plain-object form (a client mid-scan when the fix
+ *  deployed still posts the old field, and in-process callers
+ *  pass objects) - both held to isValidHeadZipAccum. Anything
+ *  else, and any decode failure, returns null: the caller
+ *  discards the resume and restarts from scratch, never trusting
+ *  a half-written state. */
+export function headAccumFromWire(value: unknown): HeadZipAccum | null {
+  if (typeof value === "string") {
+    if (value.length > HEAD_ACCUM_WIRE_MAX_CHARS) return null;
+    try {
+      const raw = gunzipSync(Buffer.from(value, "base64url"), { maxOutputLength: HEAD_ACCUM_WIRE_MAX_BYTES });
+      const parsed: unknown = JSON.parse(raw.toString("utf8"));
+      return isValidHeadZipAccum(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof value === "object" && value !== null) {
+    return isValidHeadZipAccum(value) ? (value as HeadZipAccum) : null;
+  }
+  return null;
+}
 
 /** The HEAD post-pass inputs, as an intermediate head: the files
  *  scanned so far, the total when the transport knows it (0 while
@@ -1715,7 +1782,7 @@ export const headResumeAccumToState = headZipAccumToState;
  *  - including linux - are unaffected. */
 export const HEAD_ACCUM_FILES_WIRE_BYTES = 5_000_000;
 
-export function intermediateHeadFromState(state: HeadScanState, filesTotal: number): HeadPartial & { headAccum: HeadZipAccum } {
+export function intermediateHeadFromState(state: HeadScanState, filesTotal: number): HeadPartial & { headAccumZ: string } {
   const accum = headScanStateToZipAccum(state);
   // Bound the retained contents on the wire (see
   // HEAD_ACCUM_FILES_WIRE_BYTES): the live state keeps accumulating
@@ -1755,7 +1822,7 @@ export function intermediateHeadFromState(state: HeadScanState, filesTotal: numb
     historyMethod: "git",
     retainedIncomplete: state.retainedIncomplete || truncated,
     allowlist: emptyAllowlistState(),
-    headAccum: accum,
+    headAccumZ: headAccumToWire(accum),
   };
 }
 
@@ -1767,8 +1834,8 @@ export function intermediateHeadFromState(state: HeadScanState, filesTotal: numb
  *  resume - the assemble re-derive, the one-shot scan - answers
  *  exactly as before. */
 export class HeadTimeoutPartialError extends ScanError {
-  readonly head: HeadPartial & { headAccum: HeadZipAccum };
-  constructor(head: HeadPartial & { headAccum: HeadZipAccum }) {
+  readonly head: HeadPartial & { headAccumZ: string };
+  constructor(head: HeadPartial & { headAccumZ: string }) {
     super(
       504,
       "timeout",
@@ -1810,9 +1877,9 @@ export interface ZipHeadBatchOptions extends ScanOptions {
 export interface ZipHeadBatchResult {
   /** True once the final batch ran the post-pass. */
   done: boolean;
-  /** Intermediate heads carry `zipAccum` and empty result arrays;
+  /** Intermediate heads carry `zipAccumZ` and empty result arrays;
    *  the final head is the clean HeadPartial. */
-  head: HeadPartial & { zipAccum?: HeadZipAccum };
+  head: HeadPartial & { zipAccumZ?: string };
   /** Null once done; otherwise the resume state for the next batch. */
   nextZipState: ZipResumeState | null;
   scannedThisBatch: number;
@@ -1917,7 +1984,7 @@ export async function scanHeadZipBatch(owner: string, repo: string, opts: ZipHea
     return { done: true, head, nextZipState: null, scannedThisBatch: state.scannedCount - scannedBefore };
   }
   const next: ZipResumeState = { nextOffset, totalEntries: zipState.totalEntries, endOffset: zipState.endOffset };
-  const intermediate: HeadPartial & { zipAccum?: HeadZipAccum } = {
+  const intermediate: HeadPartial & { zipAccumZ?: string } = {
     owner,
     repo,
     branch: opts.branch,
@@ -1934,7 +2001,7 @@ export async function scanHeadZipBatch(owner: string, repo: string, opts: ZipHea
     historyMethod: "git",
     retainedIncomplete: state.retainedIncomplete,
     allowlist: emptyAllowlistState(),
-    zipAccum: headScanStateToZipAccum(state),
+    zipAccumZ: headAccumToWire(headScanStateToZipAccum(state)),
   };
   return { done: false, head: intermediate, nextZipState: next, scannedThisBatch: state.scannedCount - scannedBefore };
 }

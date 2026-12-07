@@ -138,7 +138,7 @@ for (let i = 1; i <= maxChunks && !done; i++) {
     rec.filesScanned = r.progress?.filesScanned ?? null;
     rec.filesTotal = r.progress?.filesTotal ?? null;
     rec.progressStep = r.progress?.step ?? null;
-    rec.headHasAccum = !!(r.partial?.head && r.partial.head.headAccum);
+    rec.headHasAccum = !!(r.partial?.head && (r.partial.head.headAccumZ || r.partial.head.headAccum));
     rec.headFiles = r.partial?.head ? r.partial.head.filesScanned : null;
     rec.note = r.note ?? null;
     cursor = r.cursor;

@@ -22,13 +22,16 @@
 // a tampered or missing accumulator restarts from scratch with an
 // honest note; the start route passes its deadline through; and a
 // timer abort after substantial bytes routes to streaming instead
-// of a 0-file timeout (the slow-link dead zone). The
-// file checks itself for em dashes at the end.
+// of a 0-file timeout (the slow-link dead zone). The wire
+// accumulator is gzip compressed, so a linux-scale chunk-2 body
+// fits under Vercel's 4.5 MB request cap with margin; the wire
+// form round-trips exactly and the legacy object form still
+// decodes. The file checks itself for em dashes at the end.
 
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { createHeadScanState, HEAD_ACCUM_FILES_WIRE_BYTES, headResumeAccumToState, HeadTimeoutPartialError, intermediateHeadFromState, scanHead, streamHeadFilesViaTarball, TarballResumeMismatchError, type HeadZipAccum } from "../src/lib/scan";
+import { createHeadScanState, HEAD_ACCUM_FILES_WIRE_BYTES, headAccumFromWire, headResumeAccumToState, HeadTimeoutPartialError, intermediateHeadFromState, scanHead, streamHeadFilesViaTarball, TarballResumeMismatchError, type HeadZipAccum } from "../src/lib/scan";
 import type { HeadPartial } from "../src/lib/types";
 import { advanceScan, headResumeWasStreaming, HEAD_ATTEMPT_DEADLINE_MS } from "../src/lib/chunks";
 import { encodeCursor, decodeCursor, type ScanCursorData } from "../src/lib/cursor";
@@ -45,6 +48,18 @@ function check(name: string, ok: boolean, extra = "") {
   checks++;
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${extra ? ` - ${extra}` : ""}`);
   if (!ok) failures++;
+}
+
+/** Decode the accumulator off an intermediate head, whatever wire
+ *  form it rides (compressed `headAccumZ`, or the legacy object
+ *  `headAccum`). Null when the head carries none. */
+function accumOf(head: (HeadPartial & { headAccumZ?: unknown; headAccum?: unknown }) | null): HeadZipAccum | null {
+  if (head === null) return null;
+  return headAccumFromWire(head.headAccumZ ?? head.headAccum ?? null);
+}
+/** True when a head still carries an accumulator (either form). */
+function carriesAccum(head: (HeadPartial & { headAccumZ?: unknown; headAccum?: unknown }) | null): boolean {
+  return head !== null && (head.headAccumZ !== undefined || head.headAccum !== undefined);
 }
 
 /** Registry stub: every lookup 404s, so phantom + omni fail open
@@ -229,14 +244,15 @@ async function main() {
     if (first.status !== "partial") throw new Error("first chunk did not return a partial");
     check("deadline: the attempt ends inside its deadline plus unwind", tFirst < deadlineMs + 3000, `${tFirst}ms for a ${deadlineMs}ms deadline`);
     check("deadline: the partial stays at the head stage", decodeCursor(first.cursor, "fixture", "repo").stage === "head");
-    const firstHead = first.partial.head as (HeadPartial & { headAccum?: HeadZipAccum }) | null;
-    check("deadline: the partial carries an intermediate head with an accumulator", firstHead !== null && firstHead.headAccum !== undefined);
+    const firstHead = first.partial.head as (HeadPartial & { headAccumZ?: string }) | null;
+    check("deadline: the partial carries an intermediate head with an accumulator", firstHead !== null && carriesAccum(firstHead));
     // Regression check for accumulator aliasing (see
     // headScanStateToZipAccum): the drives below must not mutate the
     // head they resume from. Record its finding count now; it must
     // be identical after both drives.
-    const firstHeadSecrets = firstHead?.headAccum?.headSecrets.length ?? -1;
+    const firstHeadSecrets = accumOf(firstHead)?.headSecrets.length ?? -1;
     const firstScanned = firstHead?.filesScanned ?? 0;
+    check("deadline: the wire accumulator decodes to the same count", accumOf(firstHead)?.scannedCount === firstScanned, `decoded=${accumOf(firstHead)?.scannedCount} scanned=${firstScanned}`);
     check("deadline: the partial kept files scanned before the deadline", firstScanned > 0 && firstScanned < TOTAL_FILES, `filesScanned=${firstScanned}`);
     check("deadline: the cursor carries the resume count", decodeCursor(first.cursor, "fixture", "repo").headScanned === firstScanned, `headScanned=${decodeCursor(first.cursor, "fixture", "repo").headScanned}`);
     check("deadline: the counter reads the kept count, not zero", first.progress.filesScanned === firstScanned, `progress=${first.progress.filesScanned}`);
@@ -252,7 +268,7 @@ async function main() {
     // and the cap is a guard against an infinite loop, not a
     // target.
     let cursor: string | null = first.cursor;
-    let head: (HeadPartial & { headAccum?: HeadZipAccum }) | null = firstHead;
+    let head: (HeadPartial & { headAccumZ?: string }) | null = firstHead;
     const chunkCounts: number[] = [firstScanned];
     let chunks = 1;
     let finalHead: HeadPartial | null = null;
@@ -266,10 +282,10 @@ async function main() {
       });
       chunks++;
       if (result.status !== "partial") throw new Error(`expected a partial, got ${result.status}`);
-      const nextHead = result.partial.head as (HeadPartial & { headAccum?: HeadZipAccum }) | null;
+      const nextHead = result.partial.head as (HeadPartial & { headAccumZ?: string }) | null;
       if (nextHead === null) throw new Error("head-stage partial without a head");
       chunkCounts.push(nextHead.filesScanned);
-      if (nextHead.headAccum === undefined) {
+      if (!carriesAccum(nextHead)) {
         // Finished head: the cursor moved to history.
         finalHead = nextHead;
         check("converge: the final chunk moves the cursor to history", decodeCursor(result.cursor, "fixture", "repo").stage === "history");
@@ -292,7 +308,7 @@ async function main() {
     const incrementsSum = chunkCounts.reduce((sum, n, i) => sum + (i === 0 ? n : n - chunkCounts[i - 1]), 0);
     check("converge: per-chunk increments sum to the total (no file counted twice)", incrementsSum === TOTAL_FILES, `sum=${incrementsSum} total=${TOTAL_FILES}`);
     check("converge: final filesScanned equals filesTotal equals the fixture size", finalHead !== null && finalHead.filesScanned === TOTAL_FILES && finalHead.filesTotal === TOTAL_FILES, `scanned=${finalHead?.filesScanned} total=${finalHead?.filesTotal}`);
-    check("converge: the final head carries no accumulator", finalHead !== null && (finalHead as unknown as { headAccum?: unknown }).headAccum === undefined);
+    check("converge: the final head carries no accumulator", finalHead !== null && !carriesAccum(finalHead));
     if (finalHead !== null) {
       check("converge: resumed secrets match the one-shot scan exactly", deepDiff(sortSecrets(finalHead), sortSecrets(oneShot)) === null, deepDiff(sortSecrets(finalHead), sortSecrets(oneShot)) ?? "");
       check("converge: resumed frameworks match the one-shot scan", deepDiff(finalHead.frameworks, oneShot.frameworks) === null);
@@ -320,9 +336,9 @@ async function main() {
     // strictly-climbing check is the tripwire. The fixture order is
     // the tar order (see the converge drive above), so the skip
     // verification passes instead of restarting.
-    const streamHead = { ...firstHead, filesTotal: 0 } as HeadPartial & { headAccum?: HeadZipAccum };
+    const streamHead = { ...firstHead, filesTotal: 0 } as HeadPartial & { headAccumZ?: string };
     let streamCursor: string | null = first.cursor;
-    let streamHeadCur: (HeadPartial & { headAccum?: HeadZipAccum }) | null = streamHead;
+    let streamHeadCur: (HeadPartial & { headAccumZ?: string }) | null = streamHead;
     const streamCounts: number[] = [firstScanned];
     let streamChunks = 1;
     let streamFinal: HeadPartial | null = null;
@@ -335,10 +351,10 @@ async function main() {
       });
       streamChunks++;
       if (result.status !== "partial") throw new Error(`expected a partial, got ${result.status}`);
-      const nextHead = result.partial.head as (HeadPartial & { headAccum?: HeadZipAccum }) | null;
+      const nextHead = result.partial.head as (HeadPartial & { headAccumZ?: string }) | null;
       if (nextHead === null) throw new Error("streaming-resume partial without a head");
       streamCounts.push(nextHead.filesScanned);
-      if (nextHead.headAccum === undefined) {
+      if (!carriesAccum(nextHead)) {
         streamFinal = nextHead;
         break;
       }
@@ -362,7 +378,7 @@ async function main() {
       check("streaming-resume: resumed dependencies match the one-shot scan", deepDiff(byJson(streamFinal.dependencies), byJson(oneShot.dependencies)) === null);
       check("streaming-resume: resumed posture matches the one-shot scan", deepDiff(byJson(streamFinal.posture), byJson(oneShot.posture)) === null, deepDiff(byJson(streamFinal.posture), byJson(oneShot.posture)) ?? "");
     }
-    check("streaming-resume: the input head was not mutated by the drives", (firstHead?.headAccum?.headSecrets.length ?? -2) === firstHeadSecrets, `before=${firstHeadSecrets} after=${firstHead?.headAccum?.headSecrets.length}`);
+    check("streaming-resume: the input head was not mutated by the drives", (accumOf(firstHead)?.headSecrets.length ?? -2) === firstHeadSecrets, `before=${firstHeadSecrets} after=${accumOf(firstHead)?.headSecrets.length}`);
 
     // --- Wire cap: the intermediate head never carries unbounded
     // retained contents (DT grows it to hundreds of megabytes) ---
@@ -376,13 +392,15 @@ async function main() {
     bigState.scannedCount = 4;
     bigState.retainedBytes = 2_000_000 * 3 + 40;
     const bigHead = intermediateHeadFromState(bigState, 4);
-    const bigBytes = bigHead.headAccum.files.reduce((sum, [, content]) => sum + Buffer.byteLength(content, "utf8"), 0);
-    const bigPaths = bigHead.headAccum.files.map(([path]) => path);
+    const bigAccum = headAccumFromWire(bigHead.headAccumZ);
+    if (bigAccum === null) throw new Error("wire-cap head did not decode");
+    const bigBytes = bigAccum.files.reduce((sum, [, content]) => sum + Buffer.byteLength(content, "utf8"), 0);
+    const bigPaths = bigAccum.files.map(([path]) => path);
     check("wire-cap: retained contents are capped at the budget", bigBytes <= HEAD_ACCUM_FILES_WIRE_BYTES, `${bigBytes} bytes`);
     check("wire-cap: the manifest is always kept, even past the budget", bigPaths.includes("package.json"), bigPaths.join(","));
-    check("wire-cap: truncation is disclosed as incomplete retention", bigHead.retainedIncomplete === true && bigHead.headAccum.retainedIncomplete === true);
-    check("wire-cap: the counter and paths survive truncation", bigHead.filesScanned === 4 && bigHead.headAccum.scannedPaths.length === 4 && bigHead.headAccum.scannedCount === 4);
-    check("wire-cap: the truncated accumulator still restores", headResumeAccumToState("fixture", "repo", "main", HEAD_SHA, bigHead.headAccum) !== null);
+    check("wire-cap: truncation is disclosed as incomplete retention", bigHead.retainedIncomplete === true && bigAccum.retainedIncomplete === true);
+    check("wire-cap: the counter and paths survive truncation", bigHead.filesScanned === 4 && bigAccum.scannedPaths.length === 4 && bigAccum.scannedCount === 4);
+    check("wire-cap: the truncated accumulator still restores", headResumeAccumToState("fixture", "repo", "main", HEAD_SHA, bigAccum) !== null);
     const smallState = createHeadScanState("fixture", "repo", "main", HEAD_SHA, false);
     smallState.files.set("package.json", JSON.stringify({ name: "fixture", version: "1.0.0" }));
     smallState.files.set("src/small.ts", "export const x = 1;\n");
@@ -390,7 +408,55 @@ async function main() {
     smallState.scannedCount = 2;
     smallState.retainedBytes = 60;
     const smallHead = intermediateHeadFromState(smallState, 2);
-    check("wire-cap: a retained set under the budget passes through whole", smallHead.headAccum.files.length === 2 && smallHead.retainedIncomplete === false);
+    check("wire-cap: a retained set under the budget passes through whole", (headAccumFromWire(smallHead.headAccumZ)?.files.length ?? -1) === 2 && smallHead.retainedIncomplete === false);
+
+    // --- 413 fix: a linux-scale intermediate head fits the chunk-2
+    // request body with margin ---
+    // Live torvalds/linux chunk 1 returned a 6,943,882-byte result
+    // line (33,450 files) and chunk 2 answered 413, because the
+    // client posts the intermediate head back and Vercel caps
+    // serverless request bodies at 4.5 MB. The accumulator now
+    // rides gzip compressed (headAccumZ), so the same scale of head
+    // must serialise well under that cap. Build a linux-scale state
+    // directly: 40,000 scanned paths at linux-like lengths,
+    // retained contents past the 5 MB wire cap (truncation
+    // exercised, as on the real repo), one manifest, one finding
+    // file. The body measured is exactly what ScanProgress posts:
+    // { cursor, head, historyFindings }.
+    const WIRE_BODY_BUDGET = 3_500_000; // 1 MB of margin under Vercel's 4.5 MB cap
+    const linuxState = createHeadScanState("fixture", "linux", "main", HEAD_SHA, true);
+    linuxState.files.set("package.json", JSON.stringify({ name: "linux", version: "1.0.0" }));
+    const linuxContent = (i: number): string =>
+      Array.from({ length: 25 }, (_, j) => `static int device_${i}_op_${j}(struct device *dev, u32 flags) { return ${i * 131 + j * 17}; }\n`).join("");
+    for (let i = 0; i < 3400; i++) {
+      linuxState.files.set(`drivers/net/ethernet/vendor-${i % 50}/device-${i}.c`, linuxContent(i));
+    }
+    linuxState.scannedPaths = Array.from({ length: 40000 }, (_, i) => `drivers/net/ethernet/vendor-${i % 50}/device-${i}.c`);
+    linuxState.scannedCount = 40000;
+    linuxState.retainedBytes = 6_500_000;
+    linuxState.retainedIncomplete = true;
+    const linuxHead = intermediateHeadFromState(linuxState, 60053);
+    const linuxCursor = encodeCursor({ v: 1, owner: "fixture", repo: "linux", branch: "main", headSha: HEAD_SHA, stage: "head", historyMethod: "git", histScanned: 0, histResumeAfter: null, histPage: 1, histIdx: 0, histPageShas: [], histDone: false, histStop: null, histNote: null, headScanned: 40000 });
+    const linuxBody = JSON.stringify({ cursor: linuxCursor, head: linuxHead, historyFindings: [] });
+    const linuxBodyBytes = Buffer.byteLength(linuxBody, "utf8");
+    check("wire-budget: a linux-scale chunk-2 body fits under the 3.5 MB budget", linuxBodyBytes < WIRE_BODY_BUDGET, `${linuxBodyBytes} bytes`);
+    const linuxAccum = headAccumFromWire(linuxHead.headAccumZ);
+    if (linuxAccum === null) throw new Error("linux-scale head did not decode");
+    // The same head in the old plain-JSON form, for the before
+    // number: the field is swapped, not duplicated, so this is
+    // exactly what chunk 2 used to post.
+    const { headAccumZ: _linuxZ, ...linuxHeadNoZ } = linuxHead as HeadPartial & { headAccumZ?: string };
+    void _linuxZ;
+    const legacyBody = JSON.stringify({ cursor: linuxCursor, head: { ...linuxHeadNoZ, headAccum: linuxAccum }, historyFindings: [] });
+    const legacyBodyBytes = Buffer.byteLength(legacyBody, "utf8");
+    check("wire-budget: the plain-JSON form of the same head would still 413", legacyBodyBytes > 4_500_000, `${legacyBodyBytes} bytes`);
+    check("wire-budget: the decoded accumulator restores", headResumeAccumToState("fixture", "linux", "main", HEAD_SHA, linuxAccum) !== null);
+    const linuxRestored = headResumeAccumToState("fixture", "linux", "main", HEAD_SHA, linuxAccum);
+    check("wire-budget: the round-trip keeps the count and paths", linuxRestored !== null && linuxRestored.scannedCount === 40000 && linuxRestored.scannedPaths.length === 40000, `scanned=${linuxRestored?.scannedCount} paths=${linuxRestored?.scannedPaths.length}`);
+    check("wire-budget: the round-trip keeps the manifest past the cap", linuxRestored !== null && linuxRestored.files.has("package.json"));
+    check("wire-form: a legacy plain-object accumulator still decodes", headAccumFromWire(linuxAccum) !== null && headAccumFromWire(linuxAccum)?.scannedCount === 40000);
+    check("wire-form: garbage does not decode", headAccumFromWire("not-base64!!!") === null && headAccumFromWire(42) === null && headAccumFromWire(null) === null);
+    check("wire-form: an over-long blob does not decode", headAccumFromWire("a".repeat(16_000_001)) === null);
 
     // --- Deadline granularity: the whole-buffer parse loop checks
     // the deadline after every file, not every 256 ---
@@ -421,7 +487,7 @@ async function main() {
       return realFetch(...args);
     }) as typeof fetch;
     const tBig0 = Date.now();
-    let bigPartial: (HeadPartial & { headAccum?: HeadZipAccum }) | null = null;
+    let bigPartial: (HeadPartial & { headAccumZ?: string }) | null = null;
     let bigCompleted = false;
     try {
       const bigHead = await scanHead("fixture", "bigrepo", {
@@ -470,6 +536,7 @@ async function main() {
     // And a missing accumulator with a nonzero cursor count restarts too.
     const noAccumCursorData = { ...decodeCursor(first.cursor, "fixture", "repo") };
     const plainHead: HeadPartial = { ...(firstHead as HeadPartial) };
+    delete (plainHead as unknown as Record<string, unknown>).headAccumZ;
     delete (plainHead as unknown as Record<string, unknown>).headAccum;
     const noAccum = await advanceScan({
       owner: "fixture", repo: "repo",
@@ -644,8 +711,8 @@ async function main() {
     }) as typeof fetch;
     check("dead-zone: a slow download answers a partial, not a throw", slow.status === "partial", `status=${slow.status}`);
     if (slow.status === "partial") {
-      const slowHead = slow.partial.head as (HeadPartial & { headAccum?: HeadZipAccum }) | null;
-      check("dead-zone: the partial carries an intermediate head, not the 0-file timeout shape", slowHead !== null && slowHead.headAccum !== undefined, `head=${slowHead === null ? "null" : "present"} accum=${slowHead?.headAccum === undefined ? "absent" : "present"}`);
+      const slowHead = slow.partial.head as (HeadPartial & { headAccumZ?: string }) | null;
+      check("dead-zone: the partial carries an intermediate head, not the 0-file timeout shape", slowHead !== null && carriesAccum(slowHead), `head=${slowHead === null ? "null" : "present"} accum=${carriesAccum(slowHead) ? "present" : "absent"}`);
       check("dead-zone: the partial kept files scanned before the abort", (slowHead?.filesScanned ?? 0) > 0, `filesScanned=${slowHead?.filesScanned ?? 0}`);
       check("dead-zone: the cursor carries the resume count", decodeCursor(slow.cursor, "fixture", "slowrepo").headScanned === (slowHead?.filesScanned ?? -1), `headScanned=${decodeCursor(slow.cursor, "fixture", "slowrepo").headScanned}`);
     } else {

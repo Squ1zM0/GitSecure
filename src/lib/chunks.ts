@@ -46,6 +46,7 @@ import {
   scanHistoryPatchFallback,
   ScanError,
   HeadTimeoutPartialError,
+  headAccumFromWire,
   headResumeAccumToState,
   TarballShouldUseZipError,
   validateOwnerRepo,
@@ -402,13 +403,15 @@ export function isUsableHead(head: unknown, cursor: ScanCursorData): head is Hea
   if (typeof head !== "object" || head === null) return false;
   const h = head as Record<string, unknown>;
   if (h.owner !== cursor.owner || h.repo !== cursor.repo || h.branch !== cursor.branch || h.headSha !== cursor.headSha) return false;
-  // Phase 24: an intermediate zip head carries `zipAccum` and empty
+  // Phase 24: an intermediate zip head carries `zipAccumZ` and empty
   // result arrays - it is not a finished HEAD partial. Never
   // assemble from it; re-derive server-side like any other unusable
   // head. The same holds for an intermediate tarball head, which
-  // carries `headAccum` instead.
-  if (h.zipAccum !== undefined) return false;
-  if (h.headAccum !== undefined) return false;
+  // carries `headAccumZ` instead. (The `zipAccum` / `headAccum`
+  // spellings are the pre-413-fix legacy object form, also
+  // rejected here.)
+  if (h.zipAccum !== undefined || h.zipAccumZ !== undefined) return false;
+  if (h.headAccum !== undefined || h.headAccumZ !== undefined) return false;
   if (!Array.isArray(h.secrets) || !Array.isArray(h.frameworks) || !Array.isArray(h.dependencies) || !Array.isArray(h.posture)) return false;
   if (typeof h.filesScanned !== "number" || !Number.isFinite(h.filesScanned)) return false;
   if (typeof h.filesTotal !== "number" || !Number.isFinite(h.filesTotal)) return false;
@@ -480,7 +483,11 @@ async function zipHeadChunk(
   zipState: ZipResumeState | null,
   accumHead: HeadPartial | null,
 ): Promise<AdvanceResult> {
-  const accum = accumHead !== null ? ((accumHead as HeadPartial & { zipAccum?: unknown }).zipAccum ?? null) : null;
+  // Phase 24 follow-up (413 fix): the accumulator rides the wire
+  // gzip compressed (`zipAccumZ`); headAccumFromWire also accepts
+  // the legacy plain-object `zipAccum` form. A missing or
+  // undecodable accumulator restarts the zip scan from batch 0.
+  const accum = accumHead !== null ? headAccumFromWire((accumHead as HeadPartial & { zipAccumZ?: unknown; zipAccum?: unknown }).zipAccumZ ?? (accumHead as HeadPartial & { zipAccum?: unknown }).zipAccum ?? null) : null;
   const restarted = zipState !== null && accum === null;
   const noteForRestart = restarted
     ? "The saved current-files progress could not be used, so the current-files step restarted from the beginning."
@@ -571,7 +578,10 @@ function tarballResumeFromHead(
 ): { accum: HeadZipAccum | null; scanned: number; discarded: boolean; streaming: boolean } {
   const noResume = { accum: null as HeadZipAccum | null, scanned: 0, discarded: false, streaming: false };
   if (head === null) return noResume;
-  const accum = (head as HeadPartial & { headAccum?: unknown }).headAccum ?? null;
+  // Phase 24 follow-up (413 fix): the accumulator rides the wire
+  // gzip compressed (`headAccumZ`); headAccumFromWire also accepts
+  // the legacy plain-object `headAccum` form.
+  const accum = headAccumFromWire((head as HeadPartial & { headAccumZ?: unknown; headAccum?: unknown }).headAccumZ ?? (head as HeadPartial & { headAccum?: unknown }).headAccum ?? null);
   if (accum === null) {
     // The cursor says files were already scanned, but the caller
     // carries no accumulator to resume from: restart from scratch.
