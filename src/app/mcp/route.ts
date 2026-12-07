@@ -11,6 +11,11 @@
 // the MCP transport exactly as before (a plain GET answers 406 - the
 // stateless server holds no SSE stream open). POST and DELETE always
 // go to the transport; the endpoint behaviour is unchanged.
+// The guide response carries Vary: Accept (live fix, Dec 2026): it is
+// cached publicly for an hour, so the edge must key the entry on
+// Accept - without it the cached 200 HTML was served to MCP clients
+// asking for JSON, and the live test's plain-GET check failed with
+// 200 instead of 406.
 import { handleMcpRequest } from "@/lib/mcp";
 import { renderMcpGuideHtml } from "./guide";
 
@@ -28,6 +33,7 @@ export async function GET(req: Request) {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "public, max-age=3600",
+        Vary: "Accept",
       },
     });
   }

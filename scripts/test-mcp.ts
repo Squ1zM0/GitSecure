@@ -407,6 +407,7 @@ async function main() {
   const getHtml = await fetch(MCP_URL, { headers: { Accept: "text/html" } });
   const guideHtml = await getHtml.text();
   check("GET /mcp with Accept text/html returns 200 HTML", getHtml.ok && (getHtml.headers.get("content-type") ?? "").includes("text/html"), `got ${getHtml.status}`);
+  check("guide page response varies on Accept (edge cache must not serve it to MCP clients)", (getHtml.headers.get("vary") ?? "").toLowerCase().includes("accept"), `vary=${getHtml.headers.get("vary")}`);
   check("guide page names the four MCP tools", ["scan_repo", "get_report", "resume_scan", "list_checks"].every((t) => guideHtml.includes(t)), guideHtml.slice(0, 200));
   check("guide page carries the MCP config snippets", guideHtml.includes("https://git-secure.com/mcp") && guideHtml.includes("mcpServers"), "no mcpServers snippet found");
   check("guide page links the example reports", ["/Squ1zM0/GitSecure", "/Squ1zM0/TechDirect", "/torvalds/linux", "/DefinitelyTyped/DefinitelyTyped", "/actions/checkout"].every((u) => guideHtml.includes(u)));

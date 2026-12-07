@@ -1,0 +1,229 @@
+remote head: f72e48e975195a44680c2671ce9172ac75cbc91f
+blob: .github/dependabot.yml
+blob: .gitignore
+blob: .pre-commit-config.yaml
+blob: GITSECURE.md
+blob: LICENSE
+blob: README.md
+blob: SECURITY.md
+blob: next-env.d.ts
+blob: next.config.ts
+blob: package-lock.json
+blob: package.json
+blob: public/file.svg
+blob: public/globe.svg
+blob: public/google32450089da84fd78.html
+blob: public/llms.txt
+blob: public/logo-mark.svg
+blob: public/logo.png
+blob: public/media-generation-og-1795789201.json
+blob: public/next.svg
+blob: public/og.png
+blob: public/robots.txt
+blob: public/sitemap.xml
+blob: public/vercel.svg
+blob: public/window.svg
+blob: scripts/fixture-gen.ts
+blob: scripts/scan-history-git-live.ts
+blob: scripts/scan-techdirect.ts
+blob: scripts/test-assemble-head-validation.ts
+blob: scripts/test-code-risks-phase19.ts
+blob: scripts/test-cursor-phase9.ts
+blob: scripts/test-deps-phase13.ts
+blob: scripts/test-fixtures-phase14.ts
+blob: scripts/test-history.ts
+blob: scripts/test-map-3d.ts
+blob: scripts/test-map-ordering.ts
+blob: scripts/test-map-phase18.ts
+blob: scripts/test-map-phase19.ts
+blob: scripts/test-mcp.ts
+blob: scripts/test-phase16-worker-a.ts
+blob: scripts/test-phase16-worker-b.ts
+blob: scripts/test-phase17-worker-b.ts
+blob: scripts/test-phase17-worker-c.ts
+blob: scripts/test-phase17-worker-f.ts
+blob: scripts/test-phase20.ts
+blob: scripts/test-phase21-compare.ts
+blob: scripts/test-phase21-resume.ts
+blob: scripts/test-phase22-code.ts
+blob: scripts/test-phase22-hygiene.ts
+blob: scripts/test-phase22-iac.ts
+blob: scripts/test-phase22-supply.ts
+blob: scripts/test-phase22-workflow.ts
+blob: scripts/test-phase22b-allowlist.ts
+blob: scripts/test-phase22b-leakferret.ts
+blob: scripts/test-phase22b-lockfile.ts
+blob: scripts/test-phase22b-phantom-pwned.ts
+blob: scripts/test-phase23-drift.ts
+blob: scripts/test-phase23-omni.ts
+blob: scripts/test-phase23-phantom.ts
+blob: scripts/test-phase24-progress.ts
+blob: scripts/test-phase24-resume.ts
+blob: scripts/test-phase24-zip.ts
+blob: scripts/test-posture-phase19.ts
+blob: scripts/test-public-full.ts
+blob: scripts/test-report-markdown.ts
+blob: scripts/test-resilience-phase15.ts
+blob: scripts/test-scanner.ts
+blob: scripts/test-score-phase12.ts
+blob: scripts/test-tier3.ts
+blob: scripts/test-triage-phase10.ts
+blob: scripts/test-ui-phase15-worker-c.ts
+blob: scripts/test-ui-phase16-worker-c.ts
+blob: scripts/test-ui-phase7.ts
+blob: scripts/test-usage-phase11.ts
+blob: scripts/test-zero-rest.ts
+blob: src/app/[owner]/[repo]/page.tsx
+blob: src/app/api/mcp/route.ts
+blob: src/app/api/scan/[owner]/[repo]/route.ts
+blob: src/app/api/scan/[owner]/[repo]/tip/route.ts
+blob: src/app/api/scan/chunk/route.ts
+blob: src/app/api/scan/start/route.ts
+blob: src/app/api/scan/stream.ts
+blob: src/app/apple-icon.png
+blob: src/app/favicon.ico
+blob: src/app/globals.css
+blob: src/app/icon.png
+blob: src/app/layout.tsx
+blob: src/app/manifest.ts
+blob: src/app/mcp/guide.ts
+blob: src/app/mcp/route.ts
+blob: src/app/not-found.tsx
+blob: src/app/page.tsx
+blob: src/components/Map3D.tsx
+blob: src/components/McpSection.tsx
+blob: src/components/ReportLists.tsx
+blob: src/components/ReportView.tsx
+blob: src/components/RetryScanButton.tsx
+blob: src/components/RollAllButton.tsx
+blob: src/components/ScanProgress.tsx
+blob: src/components/ScoreDial.tsx
+blob: src/lib/allowlist-report.ts
+blob: src/lib/allowlist.ts
+blob: src/lib/chunks.ts
+blob: src/lib/ci-risks.ts
+blob: src/lib/code-risks.ts
+blob: src/lib/compare-windows.ts
+blob: src/lib/cursor.ts
+blob: src/lib/data/pwned-campaigns.ts
+blob: src/lib/data/python-imports.ts
+blob: src/lib/frameworks.ts
+blob: src/lib/history.ts
+blob: src/lib/hygiene.ts
+blob: src/lib/iac-risks.ts
+blob: src/lib/infra.ts
+blob: src/lib/links.ts
+blob: src/lib/map-3d.ts
+blob: src/lib/map-view.ts
+blob: src/lib/mcp-config.ts
+blob: src/lib/mcp.ts
+blob: src/lib/omni-audit.ts
+blob: src/lib/osv.ts
+blob: src/lib/paths.ts
+blob: src/lib/phantom-pwned.ts
+blob: src/lib/progress.ts
+blob: src/lib/provisional.ts
+blob: src/lib/rate-limit.ts
+blob: src/lib/redact.ts
+blob: src/lib/report-markdown.ts
+blob: src/lib/resume.ts
+blob: src/lib/scan-error-copy.ts
+blob: src/lib/scan-state.ts
+blob: src/lib/scan.ts
+blob: src/lib/score.ts
+blob: src/lib/secrets.ts
+blob: src/lib/supply-risks.ts
+blob: src/lib/triage.ts
+blob: src/lib/types.ts
+blob: src/lib/usage.ts
+blob: src/lib/versions.ts
+blob: src/lib/workflow-risks.ts
+blob: src/lib/zipball.ts
+blob: test-results/gitsecure-full-phase13-before.json
+blob: test-results/independent-check/gitleaks-2026-11-27.md
+blob: test-results/map-3d-bg/desktop-dark.png
+blob: test-results/map-3d-bg/desktop.png
+blob: test-results/map-3d-bg/phone-dark.png
+blob: test-results/map-3d-bg/phone.png
+blob: test-results/map-3d-camera/desktop-dark.png
+blob: test-results/map-3d-camera/desktop.png
+blob: test-results/map-3d-camera/drag-after.png
+blob: test-results/map-3d-camera/drag-before.png
+blob: test-results/map-3d-camera/drag-glide-1.png
+blob: test-results/map-3d-camera/drag-glide-2.png
+blob: test-results/map-3d-camera/drag-polar.png
+blob: test-results/map-3d-camera/drag-zoom-in.png
+blob: test-results/map-3d-camera/drag-zoom-out.png
+blob: test-results/map-3d-camera/phone-dark.png
+blob: test-results/map-3d-camera/phone.png
+blob: test-results/map-3d/design.md
+blob: test-results/map-3d/desktop-dark.png
+blob: test-results/map-3d/desktop.png
+blob: test-results/map-3d/phone-dark.png
+blob: test-results/map-3d/phone.png
+blob: test-results/map-crossings-2026-11-28.md
+blob: test-results/map-fix-2026-11-27-desktop.png
+blob: test-results/map-fix-2026-11-27-phone.png
+blob: test-results/map-grouped-2026-11-28-desktop.png
+blob: test-results/map-grouped-2026-11-28-phone.png
+blob: test-results/map-swap-2026-11-28-desktop-top.png
+blob: test-results/map-swap-2026-11-28-desktop.png
+blob: test-results/map-swap-2026-11-28-phone.png
+blob: test-results/oss-tools/inventory.md
+blob: test-results/phase11/list-1280.png
+blob: test-results/phase11/list-360.png
+blob: test-results/phase11/map-1280.png
+blob: test-results/phase11/map-360-dark.png
+blob: test-results/phase11/map-360.png
+blob: test-results/phase12-score-breakdown.md
+blob: test-results/phase13-fake-repo-vulns.json
+blob: test-results/phase13-real-dep-osv.json
+blob: test-results/phase13-vuln-inventory.md
+blob: test-results/phase14-self-scan-inventory.md
+blob: test-results/phase15-ux-audit.md
+blob: test-results/phase15/build.log
+blob: test-results/phase15/error-404.png
+blob: test-results/phase15/error-badformat.png
+blob: test-results/phase15/error-single-segment.png
+blob: test-results/phase15/home-360-dark.png
+blob: test-results/phase15/home-360-light.png
+blob: test-results/phase15/home-desktop-dark.png
+blob: test-results/phase15/home-desktop-light.png
+blob: test-results/phase15/home-skip-link-focused.png
+blob: test-results/phase15/linux-progress.png
+blob: test-results/phase15/loading-desktop.png
+blob: test-results/phase15/loading-linux.png
+blob: test-results/phase15/mcp-home-360.png
+Traceback (most recent call last):
+  File "/home/hatch/workspace/custom-connectors/custom.github-gitsecure/bin/gh-push-gitsecure.py", line 78, in <module>
+    _, blob = api("POST", f"/repos/{REPO}/git/blobs",
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/hatch/workspace/custom-connectors/custom.github-gitsecure/bin/gh-push-gitsecure.py", line 39, in api
+    with urllib.request.urlopen(req) as resp:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 215, in urlopen
+    return opener.open(url, data, timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 515, in open
+    response = self._open(req, data)
+               ^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 532, in _open
+    result = self._call_chain(self.handle_open, protocol, protocol +
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 1392, in https_open
+    return self.do_open(http.client.HTTPSConnection, req,
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 1348, in do_open
+    r = h.getresponse()
+        ^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/http/client.py", line 1457, in getresponse
+    response.begin()
+  File "/usr/lib/python3.12/http/client.py", line 336, in begin
+    version, status, reason = self._read_status()
+                              ^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/http/client.py", line 305, in _read_status
+    raise RemoteDisconnected("Remote end closed connection without"
+http.client.RemoteDisconnected: Remote end closed connection without response
