@@ -69,7 +69,10 @@
     "test:phase22b-allowlist": "tsx scripts/test-phase22b-allowlist.ts",
     "test:phase23-drift": "tsx scripts/test-phase23-drift.ts",
     "test:phase23-omni": "tsx scripts/test-phase23-omni.ts",
-    "test:phase23-phantom": "tsx scripts/test-phase23-phantom.ts"
+    "test:phase23-phantom": "tsx scripts/test-phase23-phantom.ts",
+    "test:phase24-progress": "tsx scripts/test-phase24-progress.ts",
+    "test:phase24-zip": "tsx scripts/test-phase24-zip.ts",
+    "test:phase24-resume": "tsx scripts/test-phase24-resume.ts"
   },
   "version": "0.1.0"
 }

@@ -24,9 +24,15 @@
 // the caller. A bogus cursor answers 400 with plain English - the
 // caller discards it and starts a fresh scan. The cursor protocol is
 // documented in README.md ("Scan cursors").
+//
+// Phase 24 (Option A): a HEAD-stage chunk answers as
+// newline-delimited JSON (see ../stream.ts) - progress lines, then
+// the final line carrying the AdvanceResult in exactly the shape
+// above - so the file count climbs live. History and assemble chunks
+// stay plain JSON.
 import { NextResponse } from "next/server";
-import { advanceScan } from "@/lib/chunks";
-import { ScanError } from "@/lib/scan";
+import { advanceScan, HEAD_ATTEMPT_DEADLINE_MS } from "@/lib/chunks";
+import { isHeadStageCursor, scanErrorResponse, streamChunk } from "../stream";
 
 export const maxDuration = 60;
 
@@ -79,6 +85,30 @@ export async function POST(req: Request) {
     );
   }
   try {
+    // Phase 24 (Option A): a HEAD-stage chunk (fresh scanHead run or
+    // head-stage retry) answers as a newline-delimited JSON stream
+    // (see ../stream.ts) so the file count climbs live; history and
+    // assemble chunks stay plain JSON, exactly as before.
+    // The head-stage branch already receives the caller's
+    // intermediate head (`head` above) - advanceScan validates it
+    // against the cursor and resumes the tarball scan from it. The
+    // head attempt also gets the same real deadline as the start
+    // route: without it a retry could run past the 60 s ceiling and
+    // be killed before its partial arrives, so the resume would
+    // never converge.
+    if (isHeadStageCursor(body.cursor)) {
+      return await streamChunk((onProgress) =>
+        advanceScan({
+          owner,
+          repo,
+          cursor: body.cursor as string,
+          head: head ?? null,
+          historyFindings: Array.isArray(historyFindings) ? historyFindings : [],
+          onProgress,
+          deadlineMs: Date.now() + HEAD_ATTEMPT_DEADLINE_MS,
+        }),
+      );
+    }
     const result = await advanceScan({
       owner,
       repo,
@@ -88,12 +118,6 @@ export async function POST(req: Request) {
     });
     return NextResponse.json(result);
   } catch (err) {
-    if (err instanceof ScanError) {
-      // Phase 15 (rate-limit recovery): the reset time travels with
-      // the error when GitHub said when the limit resets, so the
-      // chunk driver can say honestly how long to wait.
-      return NextResponse.json({ error: err.message, kind: err.kind, ...(err.resetAtMs !== undefined ? { resetAtMs: err.resetAtMs } : {}) }, { status: err.status });
-    }
-    return NextResponse.json({ error: "Scan failed. Try again in a bit.", kind: "unknown" }, { status: 500 });
+    return scanErrorResponse(err);
   }
 }

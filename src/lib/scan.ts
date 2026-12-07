@@ -81,6 +81,8 @@ import { gunzipSync } from "node:zlib";
 import { checkDependencies } from "./osv";
 import { emptyProgress, type ScanProgress } from "./progress";
 import { scanHistory, resolveRemoteHead, fetchPrevLockContent, type HistoryScanResult } from "./history";
+import { fetchZipCentralDirectory, fetchZipRange, parseZipBatchEntries, probeZipRangeSupport, zipballUrl, ZIP_BATCH_BYTES, ZIP_BATCH_MAX_ENTRIES, type ZipFetchFn } from "./zipball";
+import type { RegistryFetcher } from "./phantom-pwned";
 import { detectInfraFrameworks, infraFindings, isFirstPartyAction, parseWorkflowActions, parseWorkflowUses } from "./infra";
 import { isSkippablePath } from "./paths";
 import { computeScore, plainSummary } from "./score";
@@ -244,6 +246,40 @@ export interface ScanOptions {
    *  Unset = the old fixed timeouts, so one-shot callers (scanRepo,
    *  the chunk endpoint) behave exactly as before. */
   deadlineMs?: number;
+  /** Phase 24: when true, the tarball fetch may throw
+   *  TarballShouldUseZipError instead of downloading a tarball that
+   *  predicts a HEAD step past the safe budget (see
+   *  ZIP_TRIGGER_BYTES) - but only after the zip Range probe proves
+   *  the host honours Range requests. The chunk driver sets this;
+   *  one-shot callers leave it unset and take the streaming path
+   *  for big repos, exactly as before. */
+  allowZipBatches?: boolean;
+  /** Phase 24, test-only: registry fetcher for the phantom / omni
+   *  post-pass steps (they default to the global fetch; tests pass
+   *  a stub so the offline suite stays deterministic). Production
+   *  callers never pass this. */
+  fetchRegistry?: RegistryFetcher;
+  /** Phase 24 (tarball resume): the accumulated HEAD state from a
+   *  previous timed-out head chunk (the intermediate head's
+   *  `headAccum` field), plus the file count it covers. The retry
+   *  re-downloads the tarball but skips the already-scanned entries
+   *  and accumulates into the restored state. Both must agree
+   *  (the accumulator's scannedCount equals resumeScanned) and the
+   *  pinned HEAD sha must match, or the resume is discarded and the
+   *  scan restarts from scratch. */
+  resumeAccum?: HeadZipAccum | null;
+  resumeScanned?: number;
+  /** Phase 24 (tarball resume): true when the previous head chunk
+   *  already proved this tarball takes the streaming path (its
+   *  intermediate head never learned the file list, so filesTotal is
+   *  0 - see headResumeWasStreaming in chunks.ts). The retry then
+   *  skips the whole-buffer attempt entirely: it would only download
+   *  the first 100 MB into a buffer that is thrown away before the
+   *  streaming reader re-downloads from byte 0, and on a big repo
+   *  that wasted download eats the whole attempt budget (linux
+   *  stalled at 31,841 files across 6 chunks this way). Unset or
+   *  false keeps the exact current behaviour. */
+  resumeStreaming?: boolean;
 }
 
 /** Fetch the whole HEAD tree from ONE tarball download
@@ -272,8 +308,8 @@ export interface ScanOptions {
  *  streaming path instead. */
 export class TarballTooLargeForBufferError extends Error {
   readonly bytes: number;
-  constructor(bytes: number) {
-    super(`tarball download passed ${TARBALL_BUFFER_SWITCH_BYTES} bytes (${bytes} bytes read) - switching to the streaming reader`);
+  constructor(bytes: number, threshold: number = TARBALL_BUFFER_SWITCH_BYTES) {
+    super(`tarball download passed ${threshold} bytes (${bytes} bytes read) - switching to the streaming reader`);
     this.name = "TarballTooLargeForBufferError";
     this.bytes = bytes;
   }
@@ -282,61 +318,74 @@ export class TarballTooLargeForBufferError extends Error {
  *  and the streaming reader takes over. NOT a scan cap: the streaming
  *  path scans every file, just with bounded memory. */
 export const TARBALL_BUFFER_SWITCH_BYTES = 100_000_000;
-async function fetchHeadFilesViaTarball(
-  owner: string,
-  repo: string,
-  branch: string,
-  onFiles?: (fetched: number) => void,
-  // Phase 16: abort timeout for the download. Default 30 s; the
-  // chunked driver passes the time left to its loop deadline so a
-  // HEAD chunk started late still ends by that deadline.
-  timeoutMs: number = 30_000,
-): Promise<Map<string, string>> {
-  const url = `https://codeload.github.com/${owner}/${repo}/tar.gz/refs/heads/${encodeURIComponent(branch)}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let gz: Buffer;
-  try {
-    const res = await fetch(url, { signal: controller.signal, cache: "no-store" });
-    if (!res.ok) throw new Error(`tarball fetch ${res.status}`);
-    if (!res.body) throw new Error("tarball has no body");
-    // Stream the download: abort as soon as the switch trips, instead
-    // of buffering an unbounded response and checking afterwards.
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > TARBALL_BUFFER_SWITCH_BYTES) {
-        controller.abort();
-        throw new TarballTooLargeForBufferError(total);
-      }
-      chunks.push(value);
-    }
-    gz = Buffer.concat(chunks.map((c) => Buffer.from(c)));
-  } catch (err) {
-    // Phase 15 (worker D): a download ABORT (stall / 30 s timer) is a
-    // timeout, not a missing tarball - it becomes the ScanError 504
-    // the chunk driver turns into a resumable partial cursor, exactly
-    // like the streaming path. Any other failure (404, 500, parse
-    // error) still falls through to the per-file fallback in the
-    // caller. The buffer-switch error above is not an abort: it is
-    // thrown by this code, not by the aborted stream, so it is
-    // unaffected (its name is TarballTooLargeForBufferError).
-    if (err instanceof Error && err.name === "AbortError") {
-      throw new ScanError(504, "timeout", "GitHub took too long to answer. Try again.");
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
+/** Bytes read before a download-timer abort counts as "flowing, not
+ *  stalled": past this, the tarball is big enough that the streaming
+ *  reader is the right transport, and the abort routes there instead
+ *  of answering a 0-file timeout (see fetchHeadFilesViaTarball). */
+export const DOWNLOAD_ABORT_STREAM_BYTES = 1_000_000;
+
+/** Phase 24 (Option B trigger, measured 2026-12-06, this VM).
+ *  Predicted HEAD-step seconds from the compressed tarball size,
+ *  from two live points, for example Squ1zM0/TechDirect (1.77 MB
+ *  tarball, whole scanHead 2.9 s) and torvalds/linux (274.9 MB
+ *  tarball, whole scanHead 53.6 s, live, git-secure.com). Linear
+ *  fit: ~2.6 s fixed
+ *  (remote-HEAD resolve + setup) plus ~0.19 s per MB (download +
+ *  gunzip + tar parse + secret scan). The 25 s budget below is the
+ *  safe head-chunk budget inside the 40 s loop budget: a HEAD step
+ *  predicted past it is at risk of the 60 s function ceiling on a
+ *  slower day, so the trigger fires there. The trigger is a
+ *  prediction, not a cap: the streaming path still scans every
+ *  file, and a repo under the trigger keeps the exact current
+ *  behaviour (whole-buffer tarball, zero REST on the happy path).
+ *  Content-Length is the predictor - read from the response headers
+ *  as soon as they arrive, before any body byte is read. It is
+ *  present only sometimes: codeload sends it when the archive is
+ *  served from cache and omits it (chunked encoding) when the
+ *  archive is generated on the fly - measured both ways on both
+ *  formats in the same hour. When it is absent there is nothing to
+ *  predict from, so the fallback is the existing behaviour: stream
+ *  the download and let the buffer switch above decide. */
+export const ZIP_TRIGGER_BYTES = 120_000_000;
+export function predictHeadSeconds(compressedBytes: number): number {
+  return 2.6 + (compressedBytes / 1_000_000) * 0.186;
+}
+/** True when the tarball size predicts a HEAD step past the safe
+ *  25 s budget. Pure function of the size, so tests can prove the
+ *  small-repo behaviour (TechDirect 1.77 MB predicts ~2.9 s, far
+ *  under) and the huge-repo trigger (linux 274.9 MB predicts
+ *  ~53.7 s, matching the measured 53.6 s). */
+export function headExceedsSafeBudget(compressedBytes: number): boolean {
+  return predictHeadSeconds(compressedBytes) > 25;
+}
+
+/** Thrown (Phase 24) when the tarball's Content-Length predicts a
+ *  HEAD step past the safe budget. The chunk driver turns it into
+ *  zip batches; one-shot callers treat it like the buffer-switch
+ *  error and stream instead. Carries the size and the prediction so
+ *  the caller can say plainly why the transport changed. */
+export class TarballShouldUseZipError extends Error {
+  readonly bytes: number;
+  readonly predictedSeconds: number;
+  constructor(bytes: number) {
+    super(`tarball Content-Length ${bytes} bytes predicts a ${predictHeadSeconds(bytes).toFixed(1)} s HEAD step, past the 25 s safe budget`);
+    this.name = "TarballShouldUseZipError";
+    this.bytes = bytes;
+    this.predictedSeconds = predictHeadSeconds(bytes);
   }
-  const tar = gunzipSync(gz);
+}
+
+/** Parse a decompressed tar buffer into repo-relative path ->
+ *  text content for every non-skipped file. Minimal tar reader:
+ *  512-byte headers, octal size at 124..136, typeflag at 156
+ *  ('0'/NUL = file, '5' = dir, 'L' = GNU long name, 'x'/'g' =
+ *  extended headers to skip). ustar prefix at 345..500. The
+ *  tarball root is "{owner}-{repo}-{sha}/" - the first segment is
+ *  stripped. A path-traversal entry (../ or absolute) is ignored.
+ *  Exported so the Phase 24 suite can prove the zip path scans the
+ *  same files as the tarball path for the same fixture repo. */
+export function parseTarballEntries(tar: Buffer, onFiles?: (fetched: number) => void): Map<string, string> {
   const files = new Map<string, string>();
-  // Minimal tar reader: 512-byte headers, octal size at 124..136,
-  // typeflag at 156 ('0'/NUL = file, '5' = dir, 'L' = GNU long name,
-  // 'x'/'g' = extended headers to skip). ustar prefix at 345..500.
   let offset = 0;
   let longName: string | null = null;
   const readString = (b: Buffer, start: number, len: number) => b.toString("utf8", start, start + len).split("\0")[0];
@@ -367,6 +416,102 @@ async function fetchHeadFilesViaTarball(
     offset = dataStart + Math.ceil(size / 512) * 512;
   }
   return files;
+}
+
+async function fetchHeadFilesViaTarball(
+  owner: string,
+  repo: string,
+  branch: string,
+  onFiles?: (fetched: number) => void,
+  // Phase 16: abort timeout for the download. Default 30 s; the
+  // chunked driver passes the time left to its loop deadline so a
+  // HEAD chunk started late still ends by that deadline.
+  timeoutMs: number = 30_000,
+  // Phase 24 (resume): byte count at which the download gives up and
+  // the caller runs the streaming reader instead. Default is the
+  // 100 MB switch. A resume whose previous chunk already proved the
+  // streaming path passes 0, so the switch trips on the first chunk
+  // read and the retry never pays to download a buffer it throws
+  // away (see resumeStreaming in ScanOptions).
+  switchBytes: number = TARBALL_BUFFER_SWITCH_BYTES,
+): Promise<Map<string, string>> {
+  const url = `https://codeload.github.com/${owner}/${repo}/tar.gz/refs/heads/${encodeURIComponent(branch)}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let gz: Buffer;
+  // Hoisted so the catch below can tell a flowing download (route to
+  // streaming) from a stalled one (timeout).
+  let total = 0;
+  try {
+    const res = await fetch(url, { signal: controller.signal, cache: "no-store" });
+    if (!res.ok) throw new Error(`tarball fetch ${res.status}`);
+    if (!res.body) throw new Error("tarball has no body");
+    // Phase 24 (trigger): the Content-Length, when codeload sends
+    // one, is read from the headers as soon as they arrive - before
+    // a single body byte is read. Past the trigger it predicts a
+    // HEAD step the chunk cannot finish inside its budget, so the
+    // download is aborted here, not after megabytes. When it is
+    // absent (chunked encoding) there is nothing to predict from
+    // and the download proceeds exactly as before.
+    const contentLength = res.headers.get("content-length");
+    const clBytes = contentLength != null ? Number.parseInt(contentLength, 10) : Number.NaN;
+    if (Number.isFinite(clBytes) && clBytes > ZIP_TRIGGER_BYTES) {
+      controller.abort();
+      throw new TarballShouldUseZipError(clBytes);
+    }
+    // Stream the download: abort as soon as the switch trips, instead
+    // of buffering an unbounded response and checking afterwards.
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > switchBytes) {
+        controller.abort();
+        throw new TarballTooLargeForBufferError(total, switchBytes);
+      }
+      chunks.push(value);
+    }
+    gz = Buffer.concat(chunks.map((c) => Buffer.from(c)));
+  } catch (err) {
+    // Phase 15 (worker D): a download ABORT (stall / 30 s timer) is a
+    // timeout, not a missing tarball - it becomes the ScanError 504
+    // the chunk driver turns into a resumable partial cursor, exactly
+    // like the streaming path. Any other failure (404, 500, parse
+    // error) still falls through to the per-file fallback in the
+    // caller. The buffer-switch error above is not an abort: it is
+    // thrown by this code, not by the aborted stream, so it is
+    // unaffected (its name is TarballTooLargeForBufferError).
+    // Phase 24 (slow-link dead zone, measured 2026-12-06): a timer
+    // abort AFTER substantial bytes arrived is not a stall - the
+    // download was flowing, the tarball is just big and the link is
+    // slow (codeload sends no Content-Length, so the trigger cannot
+    // predict it, and at ~2 MB/s the 100 MB switch needs ~46 s,
+    // past the 30 s timer). That used to answer a 0-file timeout
+    // partial every chunk forever: the retry re-ran the same buffer
+    // attempt and never reached the streaming path. Routing it to
+    // the streaming reader instead lets the chunk scan what arrives
+    // in its remaining budget and return a resumable partial, so
+    // the next chunk goes streaming-first and the scan converges.
+    // A stall that delivered ~nothing keeps the timeout: there is
+    // nothing to stream yet. One-shot callers (no deadline) pay
+    // the same price as before - the streaming attempt runs its
+    // 50 s budget before the timeout surfaces - but they fail the
+    // same way; only the chunk driver turns the partial into
+    // progress.
+    if (err instanceof Error && err.name === "AbortError") {
+      if (total > DOWNLOAD_ABORT_STREAM_BYTES) {
+        throw new TarballTooLargeForBufferError(total, DOWNLOAD_ABORT_STREAM_BYTES);
+      }
+      throw new ScanError(504, "timeout", "GitHub took too long to answer. Try again.");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+  const tar = gunzipSync(gz);
+  return parseTarballEntries(tar, onFiles);
 }
 
 /** Per-file fallback: fetch each file from raw.githubusercontent.com
@@ -596,18 +741,43 @@ function parseTarHeader(header: Buffer, longName: string | null): TarEntry | nul
   return { rel, size, typeflag };
 }
 
+/** Thrown (Phase 24) when a tarball resume skips an entry whose path
+ *  does not match the path the previous chunk recorded at that
+ *  position - the tarball's entry order changed for the same HEAD
+ *  sha, so the skip is untrustworthy and the scan restarts from
+ *  scratch instead of silently skipping the wrong files. */
+export class TarballResumeMismatchError extends Error {
+  readonly index: number;
+  readonly expected: string;
+  readonly actual: string;
+  constructor(index: number, expected: string, actual: string) {
+    super(`tarball resume order mismatch at entry ${index}: expected ${expected}, got ${actual}`);
+    this.name = "TarballResumeMismatchError";
+    this.index = index;
+    this.expected = expected;
+    this.actual = actual;
+  }
+}
+
 /** Stream the HEAD tarball and call onEntry(path, content) for every
  *  non-skipped file, in tarball order, as its bytes arrive. Nothing is
  *  held after onEntry returns. Throws on any transport/parse failure
  *  (the caller falls back to per-file fetches) or ScanError 504 when
  *  the chunk's time budget runs out mid-download - the HEAD chunk is
- *  then retried cleanly from its cursor, never half-reported. */
+ *  then retried cleanly from its cursor, never half-reported.
+ *  Phase 24 (tarball resume): `skipEntries` skips that many leading
+ *  non-skipped entries cheaply - their bytes are still downloaded
+ *  and gunzipped (unavoidable without Range support) but never
+ *  assembled into a string or secret-scanned, and they do not count
+ *  in `scanned` or onCount. `skipPaths` names the paths those
+ *  entries must have, in order; a mismatch throws
+ *  TarballResumeMismatchError before any file is scanned. */
 export async function streamHeadFilesViaTarball(
   owner: string,
   repo: string,
   branch: string,
   onEntry: (path: string, content: string) => void,
-  opts?: { onCount?: (scanned: number) => void; budgetMs?: number },
+  opts?: { onCount?: (scanned: number) => void; budgetMs?: number; skipEntries?: number; skipPaths?: string[] },
 ): Promise<{ scanned: number }> {
   const started = Date.now();
   const budgetMs = opts?.budgetMs ?? 50_000;
@@ -647,10 +817,16 @@ export async function streamHeadFilesViaTarball(
   input.pipe(gunzip);
   let pending = Buffer.alloc(0);
   let longName: string | null = null;
-  let cur: { rel: string; size: number; received: number; chunks: Buffer[]; discard: boolean } | null = null;
+  let cur: { rel: string; size: number; received: number; chunks: Buffer[]; discard: boolean; skipData: boolean } | null = null;
   let padRemaining = 0;
   let scanned = 0;
   let done = false;
+  // Phase 24 (tarball resume): entries skipped so far, and how many
+  // remain to skip. Skipped entries never reach onEntry and never
+  // count in `scanned`.
+  let skipRemaining = opts?.skipEntries ?? 0;
+  let skipIndex = 0;
+  const skipPaths = opts?.skipPaths;
   try {
     for await (const chunk of gunzip) {
       pending = Buffer.concat([pending, chunk as Buffer]);
@@ -667,18 +843,29 @@ export async function streamHeadFilesViaTarball(
           const need = cur.size - cur.received;
           const take = Math.min(need, pending.length);
           if (take > 0) {
-            cur.chunks.push(pending.subarray(0, take));
+            // Phase 24: a skipped entry's bytes are counted but never
+            // kept - no buffers held, no string built, no scan.
+            if (!cur.skipData) cur.chunks.push(pending.subarray(0, take));
             cur.received += take;
             pending = pending.subarray(take);
           }
           if (cur.received < cur.size) break; // wait for more bytes
           // File complete: hand it over, then skip its padding.
-          const content = Buffer.concat(cur.chunks).toString("utf8");
           if (!cur.discard) {
-            onEntry(cur.rel, content);
-            scanned++;
-            opts?.onCount?.(scanned);
+            if (skipRemaining > 0) {
+              if (skipPaths !== undefined && cur.rel !== skipPaths[skipIndex]) {
+                throw new TarballResumeMismatchError(skipIndex, skipPaths[skipIndex], cur.rel);
+              }
+              skipRemaining--;
+              skipIndex++;
+            } else {
+              const content = Buffer.concat(cur.chunks).toString("utf8");
+              onEntry(cur.rel, content);
+              scanned++;
+              opts?.onCount?.(scanned);
+            }
           } else if (cur.rel === "__GS_LONGNAME__") {
+            const content = Buffer.concat(cur.chunks).toString("utf8");
             longName = content.split("\0")[0];
           }
           padRemaining = (512 - (cur.size % 512)) % 512;
@@ -696,17 +883,20 @@ export async function streamHeadFilesViaTarball(
           break;
         }
         if (entry.typeflag === "L") {
-          cur = { rel: "__GS_LONGNAME__", size: entry.size, received: 0, chunks: [], discard: true };
+          cur = { rel: "__GS_LONGNAME__", size: entry.size, received: 0, chunks: [], discard: true, skipData: false };
           continue;
         }
         if (entry.typeflag !== "0" && entry.typeflag !== "\0") {
           // Directory, symlink, extended header - skip its data.
-          cur = { rel: "", size: entry.size, received: 0, chunks: [], discard: true };
+          cur = { rel: "", size: entry.size, received: 0, chunks: [], discard: true, skipData: false };
           continue;
         }
         const rel = entry.rel;
         const discard = !rel || rel.startsWith("../") || rel.startsWith("/") || isSkippable(rel);
-        cur = { rel, size: entry.size, received: 0, chunks: [], discard };
+        // Phase 24: an entry inside the skip range never has its
+        // bytes kept - the skip decision is made at header time, so
+        // the download loop drops its chunks as they arrive.
+        cur = { rel, size: entry.size, received: 0, chunks: [], discard, skipData: !discard && skipRemaining > 0 };
       }
       if (done) break;
       if (Date.now() - started > budgetMs) {
@@ -992,275 +1182,160 @@ export function buildPosture(files: Map<string, string>): PostureIssue[] {
   return posture;
 }
 
-/** HEAD chunk (Phase 9): everything the scan learns from the current
- *  files, in one invocation - the pinned HEAD sha, the file list
- *  (from the tarball itself - its entries ARE the tree, complete by
- *  construction, unlike the recursive-tree API, which truncates
- *  past ~71k entries, so for a repo like torvalds/linux the tarball
- *  is the only complete list), HEAD secrets, frameworks,
- *  dependencies, and posture.
- *  This is the first chunk of every scan and the only chunk that
- *  touches the file list: later chunks (history, assemble) never
- *  re-fetch it. The caller keeps the returned partial and passes it
- *  back at assemble time; the server never stores it.
- *
- *  Phase 15 (worker D): ZERO api.github.com calls on the happy
- *  path. The branch and HEAD sha come from one git-protocol
- *  info/refs request (resolveRemoteHead), and the file list comes
- *  from the tarball itself - the recursive-tree API is fetched only
- *  when the tarball is unavailable and the per-file fallback needs
- *  a file list. Two transports, chosen by the download itself: the
- *  whole-buffer tarball path for tarballs up to
- *  TARBALL_BUFFER_SWITCH_BYTES (TechDirect's 1.7 MB tarball scans
- *  this way, with the full file set kept for the usage search);
- *  past that the streaming reader takes over (see
- *  streamHeadFilesViaTarball) so the HEAD step cannot OOM the
- *  function. Either way every non-skipped file is checked for
- *  secrets - the transport only changes how the bytes arrive. */
-export async function scanHead(
-  owner: string,
-  repo: string,
-  options: ScanOptions = {},
-): Promise<HeadPartial> {
-  validateOwnerRepo(owner, repo);
-  const progress: ScanProgress = emptyProgress();
-  const emit = () => options.onProgress?.({ ...progress });
-  // Phase 16: time left to the loop deadline, recomputed at each
-  // sub-step so every timeout below is capped at what remains.
-  const remainingMs = () => (options.deadlineMs != null ? options.deadlineMs - Date.now() : null);
-  // Phase 15 (worker D): branch + HEAD sha over the git protocol -
-  // no REST repo-info call, no commits-list call. A missing or
-  // private repo answers 401 on info/refs, which resolveRemoteHead
-  // reports as not-found (same plain-English 404 as before); any
-  // other failure is an upstream 502. Nothing here guesses a branch.
-  const resolveRemaining = remainingMs();
-  const remoteHead = await resolveRemoteHead(
-    owner, repo,
-    resolveRemaining != null ? { timeoutMs: Math.min(12_000, Math.max(1_000, resolveRemaining)) } : {},
-  );
-  if (!remoteHead.ok) {
-    if (remoteHead.reason === "not-found") {
-      throw new ScanError(404, "not-found", "Repository not found (or it is private). GitSecure scans public repos only.");
-    }
-    if (remoteHead.reason === "timeout") {
-      throw new ScanError(504, "timeout", "GitHub took too long to answer. Try again.");
-    }
-    throw new ScanError(502, "upstream", "GitHub couldn't be reached. Try again in a bit.");
+// ---------------------------------------------------------------------------
+// Shared HEAD-scan machinery (Phase 24).
+//
+// scanHead (one-shot: whole-buffer tarball, streaming tarball, or
+// per-file fallback) and scanHeadZipBatch (zip batches, one chunk per
+// batch) are two transports over the same scan: every file is
+// secret-scanned the moment its content arrives, only retainable
+// files are kept, and the post-pass (usage, triage, frameworks,
+// dependencies, phantom, omni, supply, allowlist) runs ONCE over the
+// accumulated state. The state below is that accumulated state, the
+// per-entry function is the scan every transport calls, and
+// finishHeadScan is the post-pass both call - so a repo scanned
+// through zip batches finishes with the identical HeadPartial as
+// the one-shot path for the same repo (same secrets, frameworks,
+// dependencies, posture sets), up to the pre-existing streaming-mode
+// caveat: the usage search runs over the retained files plus the
+// files that produced findings, not the whole tree, so a reference
+// that lives only in a non-retained file without findings is
+// invisible to usage in streaming and zip mode alike (the
+// whole-buffer tarball path sees it).
+// ---------------------------------------------------------------------------
+
+/** Accumulated HEAD-scan state: everything the post-pass reads.
+ *  Plain JSON-able except for the Maps/Sets, which the zip
+ *  accumulator serialises as arrays (see HeadZipAccum). */
+export interface HeadScanState {
+  owner: string;
+  repo: string;
+  branch: string;
+  headSha: string;
+  /** Retained file contents (manifests, configs, workflows, infra
+   *  - see retainHeadFile), the only contents the post-pass reads. */
+  files: Map<string, string>;
+  retainedBytes: number;
+  retainedIncomplete: boolean;
+  scannedCount: number;
+  /** Scanned paths, in arrival order. */
+  scannedPaths: string[];
+  headSecrets: SecretFinding[];
+  headCodeRisks: PostureIssue[];
+  headCiRisks: PostureIssue[];
+  headWorkflowRisks: PostureIssue[];
+  /** Contents of files that produced findings (up to 1 MB each),
+   *  for triage content signals and allowlist digest recovery. */
+  findingContents: Map<string, string>;
+  repoPublicKeyIdentities: Set<string>;
+  allowlistContent: string | null;
+  treeTruncated: boolean;
+  tarballFallback: boolean;
+  /** True when the transport does not hold the whole tree (streaming
+   *  tarball, zip batches): the retained-bytes budget then applies
+   *  to non-essential files, and the usage corpus is the retained
+   *  files plus the finding files. */
+  streaming: boolean;
+  /** Whole-buffer tarball path only: the full file set, so the usage
+   *  search can run over every scanned file. Null everywhere else. */
+  headCorpus: Map<string, string> | null;
+  /** The file list the report counts as filesTotal. Null means
+   *  "derive it from scannedPaths at post-pass time" (zip batches:
+   *  every entry is eventually scanned, so the scanned set IS the
+   *  file list). Set by the tarball paths, where the per-file
+   *  fallback's tree list can be longer than the fetched set (files
+   *  that could not be fetched still count in filesTotal, and the
+   *  limits line says so). */
+  chosen: { path: string; size?: number }[] | null;
+}
+
+export function createHeadScanState(owner: string, repo: string, branch: string, headSha: string, streaming: boolean): HeadScanState {
+  return {
+    owner, repo, branch, headSha,
+    files: new Map(),
+    retainedBytes: 0,
+    retainedIncomplete: false,
+    scannedCount: 0,
+    scannedPaths: [],
+    headSecrets: [],
+    headCodeRisks: [],
+    headCiRisks: [],
+    headWorkflowRisks: [],
+    findingContents: new Map(),
+    repoPublicKeyIdentities: new Set(),
+    allowlistContent: null,
+    treeTruncated: false,
+    tarballFallback: false,
+    streaming,
+    headCorpus: null,
+    chosen: null,
+  };
+}
+
+/** Scan one HEAD file the moment its content arrives: secrets,
+ *  code risks, CI risks, workflow risks, public-key identities,
+ *  the allowlist file, and retention for the post-pass. Pure
+ *  function of the state (no progress, no I/O), so every transport
+ *  calls the same code for every file. */
+export function scanHeadEntry(state: HeadScanState, path: string, content: string): void {
+  state.scannedCount++;
+  state.scannedPaths.push(path);
+  // Phase 22b: the allowlist file itself, at the repo root only.
+  if (path === ALLOWLIST_FILENAME) state.allowlistContent = content;
+  // Phase 10: repo-wide public-key identities (Layer 2 counterpart
+  // check) are collected from every file as it arrives, and the
+  // content of every file that produced a finding is kept (up to
+  // 1 MB per file - see below) so triage can run after the loop
+  // with the complete repo context. Only files with findings are
+  // retained here - bounded by the finding count, not the tree size.
+  if (content.includes("BEGIN PUBLIC KEY") || content.includes("BEGIN CERTIFICATE")) {
+    for (const id of collectPublicKeyIdentities(content)) state.repoPublicKeyIdentities.add(id);
   }
-  const branch = remoteHead.branch;
-  const headSha = remoteHead.headSha;
-  // Phase 15 (finding 1): the HEAD meta is known from here on, so a
-  // later fetch timeout can still return a resume cursor. The history
-  // method is optimistic "git": the git path is now bounded while it
-  // runs (history.ts PACK_MAX_BYTES), and the chunked driver flips
-  // the cursor to "api" if the git path fails - there is no size
-  // pre-check any more, because the size used to come from the REST
-  // repo-info call this scan no longer makes.
-  options.onHeadMeta?.({ branch, headSha, historyMethod: "git" });
-  // Whether the HEAD step is streaming the tarball (set below when
-  // the whole-buffer download trips its switch). The file list comes
-  // from the tarball either way; the tree API is fetched only if a
-  // tarball transport fails and the per-file fallback needs a list.
-  let streaming = false;
-  let treeTruncated = false;
-  let chosen: { path: string; size?: number }[] = [];
-
-  // Every file is secret-scanned the moment its content arrives, and
-  // only retainable files (manifests, configs, workflows, infra - see
-  // retainHeadFile) are kept for the framework / posture steps.
-  let headSecrets: SecretFinding[] = [];
-  // Phase 19: code risks are scanned the same way, in the same pass,
-  // so every language is covered even when its files are not retained.
-  const headCodeRisks: PostureIssue[] = [];
-  // Phase 20: CI configs are scanned the same way, in the same pass.
-  const headCiRisks: PostureIssue[] = [];
-  // Phase 22: GitHub Actions workflow risks (cache poisoning,
-  // permissions) are scanned the same way, in the same pass.
-  const headWorkflowRisks: PostureIssue[] = [];
-  const files = new Map<string, string>();
-  let retainedBytes = 0;
-  let retainedIncomplete = false;
-  let scannedCount = 0;
-  // Phase 10 triage state (see onEntry + the post-pass below).
-  const findingContents = new Map<string, string>();
-  const repoPublicKeyIdentities = new Set<string>();
-  // Phase 22b allowlist: the repo-root allowlist file, captured the
-  // moment it arrives (it is not a retained manifest, so the content
-  // would otherwise be gone by the time the post-pass runs).
-  let allowlistContent: string | null = null;
-  // Streaming mode: the tarball's own file list, in arrival order.
-  const streamedPaths: string[] = [];
-  const scannedPaths = new Set<string>();
-  const onEntry = (path: string, content: string) => {
-    scannedCount++;
-    scannedPaths.add(path);
-    if (streaming) streamedPaths.push(path);
-    // Phase 22b: the allowlist file itself, at the repo root only.
-    if (path === ALLOWLIST_FILENAME) allowlistContent = content;
-    // Phase 10: repo-wide public-key identities (Layer 2 counterpart
-    // check) are collected from every file as it arrives, and the
-    // content of every file that produced a finding is kept (up to
-    // 1 MB per file - see below) so triage can run after the loop
-    // with the complete repo context. Only files with findings are
-    // retained here - bounded by the finding count, not the tree size.
-    if (content.includes("BEGIN PUBLIC KEY") || content.includes("BEGIN CERTIFICATE")) {
-      for (const id of collectPublicKeyIdentities(content)) repoPublicKeyIdentities.add(id);
-    }
-    const beforeFindings = headSecrets.length;
-    if (/(^|\/)\.env(\.|$)/.test(path) && !path.endsWith(".env.example")) {
-      headSecrets.push(envFileFinding(path, "HEAD"));
-    }
-    headSecrets.push(...scanTextForSecrets({ path, content, commit: "HEAD" }));
-    headCodeRisks.push(...scanTextForCodeRisks({ path, content }));
-    headCiRisks.push(...scanTextForCiRisks({ path, content }));
-    headWorkflowRisks.push(...scanTextForWorkflowRisks({ path, content }));
-    // Keep the content only for files under 1 MB: triage needs the
-    // file text for its content/crypto signals, and a multi-MB file
-    // with one finding must not defeat the streaming path's bounded
-    // memory. A finding in a larger file still gets its path,
-    // filename, and detector signals - only the content signals are
-    // unavailable for it.
-    if (headSecrets.length > beforeFindings && Buffer.byteLength(content, "utf8") <= 1_000_000) findingContents.set(path, content);
-    if (retainHeadFile(path)) {
-      // Manifests / configs / workflows (priority <= 2) are the files
-      // the dependency and posture steps MUST have - they are small
-      // and always retained, so a flood of big .ts/.js files early in
-      // the tarball cannot crowd them out of the budget. Everything
-      // else is kept only while the retained-bytes budget lasts; when
-      // it runs out the report says framework detection may be
-      // incomplete (secrets were still checked in every file).
-      const mustKeep = priority(path) <= 2;
-      if (!mustKeep && streaming && retainedBytes + Buffer.byteLength(content, "utf8") > RETAINED_HEAD_BYTES_BUDGET) {
-        retainedIncomplete = true;
-      } else {
-        files.set(path, content);
-        retainedBytes += Buffer.byteLength(content, "utf8");
-      }
-    }
-    progress.filesScanned = scannedCount;
-    emit();
-  };
-  const onCount = (n: number) => {
-    progress.filesScanned = n;
-    emit();
-  };
-  // Phase 16: the whole-buffer paths parse + secret-scan the entire
-  // tree in memory after the download - CPU proportional to tree
-  // size, with no timeout of its own. If the loop deadline passes
-  // mid-parse, stop with the timeout the chunk driver turns into a
-  // resumable partial cursor, instead of running on past Vercel's
-  // 60 s ceiling and returning nothing. Checked every 256 files so
-  // the check itself costs nothing.
-  const HEAD_TIMEOUT_MESSAGE =
-    "The current-files download took too long, so this chunk stopped before finishing. Nothing was half-reported - run the scan again and it picks up from the start of the current-files step.";
-  let parseCount = 0;
-  const checkParseDeadline = () => {
-    if (options.deadlineMs != null && ++parseCount % 256 === 0 && Date.now() > options.deadlineMs) {
-      throw new ScanError(504, "timeout", HEAD_TIMEOUT_MESSAGE);
-    }
-  };
-
-  let tarballFallback = false;
-  // Phase 11: the whole-buffer tarball path returns the full file
-  // set as a Map - kept so the usage search below can run over every
-  // scanned file. Streaming mode never holds the full set, so it
-  // stays null and usage searches the retained files instead.
-  let headCorpus: Map<string, string> | null = null;
-  // Phase 15 (worker D): tarball first - the file list comes from
-  // its entries, so the happy path makes no tree call at all. The
-  // recursive-tree API is a fallback only: it supplies the file list
-  // when a tarball transport fails and the per-file fallback needs
-  // one. (That is the one remaining REST call in the HEAD step, and
-  // it runs only on failure.)
-  const fetchTree = async () => {
-    const tree = await ghJson<{ tree: { path: string; type: string; size?: number }[]; truncated?: boolean }>(
-      `${GH_API}/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
-    );
-    treeTruncated = tree.truncated ?? false;
-    return tree.tree;
-  };
-  try {
-    const tarballRemaining = remainingMs();
-    const full = await fetchHeadFilesViaTarball(
-      owner, repo, branch, onCount,
-      tarballRemaining != null ? Math.min(30_000, Math.max(500, tarballRemaining)) : 30_000,
-    );
-    headCorpus = full;
-    // The tarball is the complete file list - UNLIMITED, no slice,
-    // no count cap.
-    chosen = [...full.keys()]
-      .map((path) => ({ path }))
-      .sort((a, b) => priority(a.path) - priority(b.path) || a.path.localeCompare(b.path));
-    progress.filesTotal = chosen.length;
-    emit();
-    for (const [path, content] of full) {
-      onEntry(path, content);
-      checkParseDeadline();
-    }
-  } catch (err) {
-    // Phase 15 (worker D): a tarball TIMEOUT is not a missing
-    // tarball - it propagates as the ScanError 504 the chunk driver
-    // turns into a resumable partial cursor, exactly like the
-    // streaming path. Only a genuinely unavailable tarball falls
-    // through to the per-file fallback below.
-    if (err instanceof ScanError && err.kind === "timeout") throw err;
-    if (err instanceof TarballTooLargeForBufferError) {
-      // Past the buffer switch: stream the same tarball instead of
-      // buffering it - same files, bounded memory.
-      streaming = true;
-      try {
-        const streamRemaining = remainingMs();
-        await streamHeadFilesViaTarball(owner, repo, branch, onEntry, {
-          onCount,
-          budgetMs: streamRemaining != null ? Math.max(500, streamRemaining) : 50_000,
-        });
-      } catch (streamErr) {
-        if (streamErr instanceof ScanError && streamErr.kind === "timeout") throw streamErr;
-        tarballFallback = true;
-        // Per-file fallback needs a file list: fetch the tree now,
-        // and skip the files the tarball already delivered so
-        // nothing is scanned twice.
-        const remaining = (await fetchTree())
-          .filter((t) => t.type === "blob" && !isSkippable(t.path) && !scannedPaths.has(t.path))
-          .sort((a, b) => priority(a.path) - priority(b.path) || a.path.localeCompare(b.path));
-        const perFileRemaining = remainingMs();
-        await streamHeadFilesPerFile(owner, repo, branch, remaining, onEntry, {
-          onCount,
-          budgetMs: perFileRemaining != null ? Math.max(500, perFileRemaining) : 50_000,
-        });
-      }
-      // The tarball is the complete file list in streaming mode - the
-      // tree is never consulted, so it cannot truncate the count.
-      chosen = streamedPaths
-        .map((path) => ({ path }))
-        .sort((a, b) => priority(a.path) - priority(b.path) || a.path.localeCompare(b.path));
-      progress.filesTotal = chosen.length;
+  const beforeFindings = state.headSecrets.length;
+  if (/(^|\/)\.env(\.|$)/.test(path) && !path.endsWith(".env.example")) {
+    state.headSecrets.push(envFileFinding(path, "HEAD"));
+  }
+  state.headSecrets.push(...scanTextForSecrets({ path, content, commit: "HEAD" }));
+  state.headCodeRisks.push(...scanTextForCodeRisks({ path, content }));
+  state.headCiRisks.push(...scanTextForCiRisks({ path, content }));
+  state.headWorkflowRisks.push(...scanTextForWorkflowRisks({ path, content }));
+  // Keep the content only for files under 1 MB: triage needs the
+  // file text for its content/crypto signals, and a multi-MB file
+  // with one finding must not defeat the streaming path's bounded
+  // memory. A finding in a larger file still gets its path,
+  // filename, and detector signals - only the content signals are
+  // unavailable for it.
+  if (state.headSecrets.length > beforeFindings && Buffer.byteLength(content, "utf8") <= 1_000_000) state.findingContents.set(path, content);
+  if (retainHeadFile(path)) {
+    // Manifests / configs / workflows (priority <= 2) are the files
+    // the dependency and posture steps MUST have - they are small
+    // and always retained, so a flood of big .ts/.js files early in
+    // the tarball cannot crowd them out of the budget. Everything
+    // else is kept only while the retained-bytes budget lasts; when
+    // it runs out the report says framework detection may be
+    // incomplete (secrets were still checked in every file).
+    const mustKeep = priority(path) <= 2;
+    if (!mustKeep && state.streaming && state.retainedBytes + Buffer.byteLength(content, "utf8") > RETAINED_HEAD_BYTES_BUDGET) {
+      state.retainedIncomplete = true;
     } else {
-      // Tarball unavailable: the tree API (REST fallback) supplies
-      // the file list and files are fetched one by one - same files,
-      // just slower.
-      tarballFallback = true;
-      const allFiles = (await fetchTree()).filter((t) => t.type === "blob" && !isSkippable(t.path));
-      chosen = [...allFiles].sort((a, b) => priority(a.path) - priority(b.path) || a.path.localeCompare(b.path));
-      // UNLIMITED: the whole non-skipped tree, no slice, no count cap.
-      progress.filesTotal = chosen.length;
-      emit();
-      const perFileRemaining = remainingMs();
-      const full = await fetchHeadFiles(
-        owner, repo, branch, chosen, onCount,
-        perFileRemaining != null ? { budgetMs: Math.max(500, perFileRemaining) } : undefined,
-      );
-      headCorpus = full;
-      for (const [path, content] of full) {
-        onEntry(path, content);
-        checkParseDeadline();
-      }
+      state.files.set(path, content);
+      state.retainedBytes += Buffer.byteLength(content, "utf8");
     }
   }
-  progress.filesScanned = scannedCount;
-  progress.step = "history";
-  emit();
+}
 
+/** The HEAD post-pass, run ONCE over the accumulated state: usage,
+ *  triage, allowlist, frameworks + dependencies, phantom + omni,
+ *  supply, and the assembled posture. The file list is the state's
+ *  chosen list when the transport set one, else the scanned paths
+ *  in priority order (identical either way - the sort is total, so
+ *  the derivation order cannot change the result). */
+export async function finishHeadScan(state: HeadScanState, options: ScanOptions = {}): Promise<HeadPartial> {
+  const { owner, repo, branch, headSha, files, findingContents, repoPublicKeyIdentities } = state;
+  let headSecrets = state.headSecrets;
+  const chosen = (state.chosen ?? state.scannedPaths.map((path) => ({ path }))).sort(
+    (a, b) => priority(a.path) - priority(b.path) || a.path.localeCompare(b.path),
+  );
   // Phase 10 triage (HEAD): annotate every HEAD secret finding with
   // the layered triage verdict. Runs after the whole tree is scanned
   // so the public-counterpart and usage signals see the complete repo.
@@ -1273,7 +1348,7 @@ export async function scanHead(
   // outside that subset cannot be seen there. Triage never removes
   // a finding - headSecrets keeps its length - and the score still
   // uses the detector severity (see triage.ts).
-  const usageCorpus = headCorpus ?? new Map<string, string>([...files, ...findingContents]);
+  const usageCorpus = state.headCorpus ?? new Map<string, string>([...files, ...findingContents]);
   computeUsageForFindings(headSecrets, usageCorpus, (f) => {
     const content = findingContents.get(f.file) ?? files.get(f.file);
     return {
@@ -1296,7 +1371,7 @@ export async function scanHead(
   // the finding's type and file. The parsed state and the HEAD counts
   // ride the HEAD partial to assembleReport, which applies the path
   // entries to history findings and merges the counts.
-  const allowlistState = parseAllowlistToState(allowlistContent);
+  const allowlistState = parseAllowlistToState(state.allowlistContent);
   if (allowlistState.present) {
     const applied = applyAllowlist(headSecrets, allowlistState, (f) => findingContents.get(f.file));
     headSecrets = applied.kept;
@@ -1373,7 +1448,7 @@ export async function scanHead(
   // and an info issue says the check was unavailable, mirroring
   // osv-unavailable in assembleReport. A name cap or partial lookup
   // failures get the same honest treatment, never silent guesses.
-  const phantomPwned = await scanPhantomPwned(files, dedupedDeps, { deadlineMs: options.deadlineMs ?? null, minAgeDays: PHANTOM_MIN_AGE_DAYS });
+  const phantomPwned = await scanPhantomPwned(files, dedupedDeps, { deadlineMs: options.deadlineMs ?? null, minAgeDays: PHANTOM_MIN_AGE_DAYS, ...(options.fetchRegistry ? { fetchRegistry: options.fetchRegistry } : {}) });
   const phantomPwnedNotes: PostureIssue[] = [];
   if (phantomPwned.phantomUnavailable) {
     phantomPwnedNotes.push({
@@ -1412,7 +1487,7 @@ export async function scanHead(
   // the .npmrc / pip.conf audit. Same fail-open bounds as the
   // phantom phase; the notes mirror phantom-unavailable /
   // phantom-capped / phantom-partial.
-  const omniAudit = await scanOmniAudit(files, dedupedDeps, { deadlineMs: options.deadlineMs ?? null });
+  const omniAudit = await scanOmniAudit(files, dedupedDeps, { deadlineMs: options.deadlineMs ?? null, ...(options.fetchRegistry ? { fetchRegistry: options.fetchRegistry } : {}) });
   const omniAuditNotes: PostureIssue[] = [];
   if (omniAudit.confusionUnavailable) {
     omniAuditNotes.push({
@@ -1465,10 +1540,10 @@ export async function scanHead(
     repo,
     branch,
     headSha,
-    filesScanned: scannedCount,
+    filesScanned: state.scannedCount,
     filesTotal: chosen.length,
-    treeTruncated,
-    tarballFallback,
+    treeTruncated: state.treeTruncated,
+    tarballFallback: state.tarballFallback,
     secrets: headSecrets,
     frameworks,
     dependencies: dedupedDeps,
@@ -1486,7 +1561,7 @@ export async function scanHead(
     // above) plus their honest-coverage info notes. Phase 23
     // appends the omni-audit live-confusion and registry-config
     // findings plus their coverage notes.
-    posture: [...buildPosture(files), ...headCodeRisks, ...headCiRisks, ...headWorkflowRisks, ...scanSupplyRisks(files, dedupedDeps, prevLockContent), ...phantomPwned.issues, ...phantomPwnedNotes, ...omniAudit.issues, ...omniAuditNotes],
+    posture: [...buildPosture(files), ...state.headCodeRisks, ...state.headCiRisks, ...state.headWorkflowRisks, ...scanSupplyRisks(files, dedupedDeps, prevLockContent), ...phantomPwned.issues, ...phantomPwnedNotes, ...omniAudit.issues, ...omniAuditNotes],
     unpinnedCount,
     // Phase 15 (worker D): optimistic "git" - the git history path
     // is bounded while it runs, and the chunked driver flips the
@@ -1494,12 +1569,751 @@ export async function scanHead(
     // nothing in the scan reads it, because both gates that needed
     // it are streaming bounds now.
     historyMethod: "git",
-    retainedIncomplete,
+    retainedIncomplete: state.retainedIncomplete,
     // Phase 22b allowlist: the parsed file plus the HEAD suppression
     // counts, so assembleReport can finish the job on history findings.
     allowlist: allowlistState,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Zip-batch HEAD scan (Phase 24, Option B).
+//
+// One chunk of a zip-batched HEAD stage: fetch one contiguous batch
+// of zipball entries with a Range request, scan them into the
+// accumulated state, and return the merged intermediate head (which
+// carries the accumulator for the next chunk) plus the cursor for
+// the next batch. The FINAL batch runs finishHeadScan once over the
+// accumulated state and returns the clean HeadPartial - identical
+// to the one-shot path for the same repo (see the shared-machinery
+// note above). The cursor never carries findings or file contents:
+// the accumulator rides inside the intermediate head, exactly like
+// history findings ride with the caller today.
+// ---------------------------------------------------------------------------
+
+/** Accumulated zip-batch HEAD state, as plain JSON: everything an
+ *  intermediate head must carry so the next batch can continue the
+ *  scan and the final batch can run the post-pass. Carried inside
+ *  the intermediate head object (extra `zipAccum` field), never in
+ *  the cursor. */
+export interface HeadZipAccum {
+  files: Array<[string, string]>;
+  findingContents: Array<[string, string]>;
+  publicKeyIds: string[];
+  allowlistContent: string | null;
+  scannedCount: number;
+  scannedPaths: string[];
+  retainedBytes: number;
+  retainedIncomplete: boolean;
+  headSecrets: SecretFinding[];
+  headCodeRisks: PostureIssue[];
+  headCiRisks: PostureIssue[];
+  headWorkflowRisks: PostureIssue[];
+}
+
+export function headScanStateToZipAccum(state: HeadScanState): HeadZipAccum {
+  return {
+    files: [...state.files],
+    findingContents: [...state.findingContents],
+    publicKeyIds: [...state.repoPublicKeyIdentities],
+    allowlistContent: state.allowlistContent,
+    scannedCount: state.scannedCount,
+    scannedPaths: [...state.scannedPaths],
+    retainedBytes: state.retainedBytes,
+    retainedIncomplete: state.retainedIncomplete,
+    // Copies, not aliases: a resumed scan pushes new findings onto
+    // the restored state's arrays, and aliasing would mutate the
+    // head it resumed from - the next drive from that same head
+    // would then double-count every finding (caught live in the
+    // suite when the first attempt scanned 1 file and the streaming
+    // drive re-scanned both secret files).
+    headSecrets: [...state.headSecrets],
+    headCodeRisks: [...state.headCodeRisks],
+    headCiRisks: [...state.headCiRisks],
+    headWorkflowRisks: [...state.headWorkflowRisks],
+  };
+}
+
+/** Rebuild scan state from a carried accumulator. Returns null
+ *  when the accumulator is missing or malformed - the caller then
+ *  restarts the zip scan from batch 0 rather than trusting a
+ *  half-written state. Strict, like decodeCursor: wrong types,
+ *  negative counts, or a scannedPaths/scannedCount mismatch all
+ *  fail closed. */
+export function headZipAccumToState(owner: string, repo: string, branch: string, headSha: string, accum: unknown): HeadScanState | null {
+  if (typeof accum !== "object" || accum === null || Array.isArray(accum)) return null;
+  const a = accum as Record<string, unknown>;
+  const isPairArray = (v: unknown): v is Array<[string, string]> =>
+    Array.isArray(v) && v.every((p) => Array.isArray(p) && p.length === 2 && typeof p[0] === "string" && typeof p[1] === "string");
+  const isFindingArray = (v: unknown): v is SecretFinding[] =>
+    Array.isArray(v) && v.every((f) => typeof f === "object" && f !== null && typeof (f as SecretFinding).type === "string" && typeof (f as SecretFinding).file === "string");
+  const isPostureArray = (v: unknown): v is PostureIssue[] =>
+    Array.isArray(v) && v.every((f) => typeof f === "object" && f !== null && typeof (f as PostureIssue).id === "string");
+  if (!isPairArray(a.files) || !isPairArray(a.findingContents)) return null;
+  if (!Array.isArray(a.publicKeyIds) || a.publicKeyIds.some((s) => typeof s !== "string")) return null;
+  if (a.allowlistContent !== null && typeof a.allowlistContent !== "string") return null;
+  if (typeof a.scannedCount !== "number" || !Number.isInteger(a.scannedCount) || a.scannedCount < 0) return null;
+  if (!Array.isArray(a.scannedPaths) || a.scannedPaths.some((s) => typeof s !== "string")) return null;
+  if ((a.scannedPaths as string[]).length !== a.scannedCount) return null;
+  if (typeof a.retainedBytes !== "number" || !Number.isFinite(a.retainedBytes) || a.retainedBytes < 0) return null;
+  if (typeof a.retainedIncomplete !== "boolean") return null;
+  if (!isFindingArray(a.headSecrets) || !isPostureArray(a.headCodeRisks) || !isPostureArray(a.headCiRisks) || !isPostureArray(a.headWorkflowRisks)) return null;
+  const state = createHeadScanState(owner, repo, branch, headSha, true);
+  state.files = new Map(a.files);
+  state.findingContents = new Map(a.findingContents);
+  state.repoPublicKeyIdentities = new Set(a.publicKeyIds as string[]);
+  state.allowlistContent = a.allowlistContent as string | null;
+  state.scannedCount = a.scannedCount as number;
+  state.scannedPaths = [...(a.scannedPaths as string[])];
+  state.retainedBytes = a.retainedBytes as number;
+  state.retainedIncomplete = a.retainedIncomplete as boolean;
+  // Copies, not aliases (see headScanStateToZipAccum): the restored
+  // state accumulates into these arrays, and aliasing would mutate
+  // the accumulator it was restored from.
+  state.headSecrets = [...(a.headSecrets as SecretFinding[])];
+  state.headCodeRisks = [...(a.headCodeRisks as PostureIssue[])];
+  state.headCiRisks = [...(a.headCiRisks as PostureIssue[])];
+  state.headWorkflowRisks = [...(a.headWorkflowRisks as PostureIssue[])];
+  return state;
+}
+
+/** Phase 24 (tarball resume): the same accumulated state shape as
+ *  HeadZipAccum, carried in the intermediate head's `headAccum`
+ *  field instead of `zipAccum`. The tarball retry re-downloads the
+ *  archive (codeload ignores Range requests, so the zip transport
+ *  cannot run live) but skips the entries the accumulator already
+ *  covers, so both transports share one resume state shape and one
+ *  strict validator. */
+export type HeadResumeAccum = HeadZipAccum;
+export const headScanStateToResumeAccum = headScanStateToZipAccum;
+export const headResumeAccumToState = headZipAccumToState;
+
+/** The HEAD post-pass inputs, as an intermediate head: the files
+ *  scanned so far, the total when the transport knows it (0 while
+ *  the streaming path has not finished - the total is unknown until
+ *  the last entry arrives), empty result arrays (the post-pass runs
+ *  once at the end, never per chunk), and the accumulator the next
+ *  chunk resumes from. The cursor carries only the resume count;
+ *  findings and file contents ride here, never in the cursor. */
+/** Phase 24 (tarball resume, DT): bytes of retained file contents
+ *  the intermediate head may carry on the wire. The accumulator
+ *  reuses the zip shape, whose `files` holds full retained contents
+ *  - and on the whole-buffer path retention is uncapped (the 100 MB
+ *  streaming budget only gates streaming mode), so a content-heavy
+ *  repo like DefinitelyTyped (nearly every file is a retained .d.ts)
+ *  grows the timeout partial to hundreds of megabytes: the chunk
+ *  then spends minutes stringifying, sending, and parsing one result
+ *  line instead of answering by its deadline. The cap keeps the
+ *  result line to single-digit megabytes (paths are NOT capped - the
+ *  counter and the skip verification need every one). Manifests,
+ *  configs, and workflows (priority 0-2) are always kept - they are
+ *  small and the post-pass must have them - and the cap only drops
+ *  bulky .ts/.js bodies past the budget, in scan order. Anything
+ *  dropped sets retainedIncomplete, so the report discloses that
+ *  framework detection may be incomplete (secrets were still
+ *  checked in every file). Repos whose retained set fits the budget
+ *  - including linux - are unaffected. */
+export const HEAD_ACCUM_FILES_WIRE_BYTES = 5_000_000;
+
+export function intermediateHeadFromState(state: HeadScanState, filesTotal: number): HeadPartial & { headAccum: HeadZipAccum } {
+  const accum = headScanStateToZipAccum(state);
+  // Bound the retained contents on the wire (see
+  // HEAD_ACCUM_FILES_WIRE_BYTES): the live state keeps accumulating
+  // uncapped in memory, but the carried copy is truncated, so a
+  // timeout chunk answers instead of drowning in its own result.
+  let cappedBytes = 0;
+  let truncated = false;
+  const cappedFiles: Array<[string, string]> = [];
+  for (const [path, content] of accum.files) {
+    const bytes = Buffer.byteLength(content, "utf8");
+    if (priority(path) <= 2 || cappedBytes + bytes <= HEAD_ACCUM_FILES_WIRE_BYTES) {
+      cappedFiles.push([path, content]);
+      cappedBytes += bytes;
+    } else {
+      truncated = true;
+    }
+  }
+  if (truncated) {
+    accum.files = cappedFiles;
+    accum.retainedBytes = cappedBytes;
+    accum.retainedIncomplete = true;
+  }
+  return {
+    owner: state.owner,
+    repo: state.repo,
+    branch: state.branch,
+    headSha: state.headSha,
+    filesScanned: state.scannedCount,
+    filesTotal,
+    treeTruncated: state.treeTruncated,
+    tarballFallback: state.tarballFallback,
+    secrets: [],
+    frameworks: [],
+    dependencies: [],
+    posture: [],
+    unpinnedCount: 0,
+    historyMethod: "git",
+    retainedIncomplete: state.retainedIncomplete || truncated,
+    allowlist: emptyAllowlistState(),
+    headAccum: accum,
+  };
+}
+
+/** Thrown (Phase 24) when a HEAD chunk runs out of time after files
+ *  were scanned: unlike the plain ScanError 504, it carries the
+ *  intermediate head, so the chunk driver returns the partial with
+ *  its cursor instead of discarding everything scanned. It is a
+ *  ScanError (504, timeout) so any caller that does not know about
+ *  resume - the assemble re-derive, the one-shot scan - answers
+ *  exactly as before. */
+export class HeadTimeoutPartialError extends ScanError {
+  readonly head: HeadPartial & { headAccum: HeadZipAccum };
+  constructor(head: HeadPartial & { headAccum: HeadZipAccum }) {
+    super(
+      504,
+      "timeout",
+      "The current-files step ran out of time, so this chunk stopped with the files scanned so far kept. The next chunk resumes from there instead of starting over.",
+    );
+    this.name = "HeadTimeoutPartialError";
+    this.head = head;
+  }
+}
+
+/** Resume state for the zip batches: the next byte offset to fetch
+ *  from, the total scannable entries (filesTotal), and the offset
+ *  where entry data ends (central directory start). All three ride
+ *  the cursor (see cursor.ts); the entries themselves are never
+ *  carried, each batch re-reads its byte range. */
+export interface ZipResumeState {
+  nextOffset: number;
+  totalEntries: number;
+  endOffset: number;
+}
+
+export interface ZipHeadBatchOptions extends ScanOptions {
+  branch: string;
+  headSha: string;
+  /** Null on the first batch (the central directory is fetched,
+   *  and the totals are computed from it). */
+  zipState: ZipResumeState | null;
+  /** Null on the first batch (fresh state). */
+  accum: HeadZipAccum | null;
+  /** Test override for the batch byte size (default
+   *  ZIP_BATCH_BYTES). Small values force multi-batch resumes. */
+  batchBytes?: number;
+  /** Test-only: zipball URL override (a local Range server). */
+  zipUrlOverride?: string;
+  /** Test-only: fetch implementation override. */
+  fetchImpl?: ZipFetchFn;
+}
+
+export interface ZipHeadBatchResult {
+  /** True once the final batch ran the post-pass. */
+  done: boolean;
+  /** Intermediate heads carry `zipAccum` and empty result arrays;
+   *  the final head is the clean HeadPartial. */
+  head: HeadPartial & { zipAccum?: HeadZipAccum };
+  /** Null once done; otherwise the resume state for the next batch. */
+  nextZipState: ZipResumeState | null;
+  scannedThisBatch: number;
+}
+
+/** Run one zip-batch HEAD chunk. Throws ScanError 504 when the
+ *  chunk's deadline passes mid-batch (the caller returns a partial
+ *  with the advanced cursor - progress kept, never a silent
+ *  partial report) and ZipError on transport/parse/unsupported
+ *  failures (transport = resumable, parse/unsupported = fall back
+ *  to the tarball path). */
+export async function scanHeadZipBatch(owner: string, repo: string, opts: ZipHeadBatchOptions): Promise<ZipHeadBatchResult> {
+  validateOwnerRepo(owner, repo);
+  const zipUrl = opts.zipUrlOverride ?? zipballUrl(owner, repo, opts.branch);
+  const fetchImpl = opts.fetchImpl;
+  const batchBytes = opts.batchBytes ?? ZIP_BATCH_BYTES;
+  const deadlineMs = opts.deadlineMs ?? null;
+  let state = opts.accum !== null ? headZipAccumToState(owner, repo, opts.branch, opts.headSha, opts.accum) : createHeadScanState(owner, repo, opts.branch, opts.headSha, true);
+  let zipState = opts.zipState;
+  if (state === null) {
+    // The carried accumulator was malformed: restart the zip scan
+    // from batch 0 rather than trusting a half-written state.
+    state = createHeadScanState(owner, repo, opts.branch, opts.headSha, true);
+    zipState = null;
+  }
+  if (opts.accum === null && zipState !== null) {
+    // The caller lost the accumulated state (or never carried it):
+    // a fresh state starting mid-archive would silently drop every
+    // entry before the resume offset, so restart from batch 0.
+    zipState = null;
+  }
+  // The fetch phase (central directory + batch range) is bounded by
+  // the chunk deadline: past it the requests abort and the batch
+  // fails as a transport error, so the chunk returns a resumable
+  // partial instead of running past the ceiling. The timer is
+  // cleared once the range arrives; the parse loop and the post-pass
+  // check the deadline themselves.
+  const fetchController = deadlineMs !== null ? new AbortController() : null;
+  const fetchTimer =
+    fetchController !== null && deadlineMs !== null
+      ? setTimeout(() => fetchController.abort(), Math.max(0, deadlineMs - Date.now()))
+      : undefined;
+  let startOffset = 0;
+  let endExclusive = 0;
+  let buf: Buffer;
+  try {
+    if (zipState === null) {
+      // First batch: the central directory (one trailing Range
+      // request) lists every entry with its byte offset, so the file
+      // list and the totals come from it - no tree API call, no
+      // re-download. Entries the scanner skips (directories are
+      // already dropped by the directory parse; skippable paths and
+      // traversal attempts are dropped here) do not count in
+      // filesTotal, matching the tarball path's count.
+      const dir = await fetchZipCentralDirectory(zipUrl, fetchImpl, fetchController?.signal);
+      const scannable = dir.entries.filter((e) => !isSkippable(e.path) && !e.path.startsWith("../") && !e.path.startsWith("/"));
+      zipState = { nextOffset: 0, totalEntries: scannable.length, endOffset: dir.endOffset };
+    }
+    startOffset = zipState.nextOffset;
+    endExclusive = Math.min(startOffset + batchBytes, zipState.endOffset);
+    buf = await fetchZipRange(zipUrl, startOffset, endExclusive, fetchImpl, fetchController?.signal);
+  } finally {
+    clearTimeout(fetchTimer);
+  }
+  const scannedBefore = state.scannedCount;
+  let nextOffset = startOffset;
+  let entriesThisBatch = 0;
+  // Entries are pulled one at a time (manual iteration, not for/of)
+  // so the deadline and entry-count stops keep the exact resume
+  // offset, and so a batch that yields nothing still advances past
+  // the bytes the parser consumed.
+  const gen = parseZipBatchEntries(buf, startOffset, isSkippablePath);
+  let stoppedEarly = false;
+  let consumedThrough = startOffset;
+  for (;;) {
+    const step = gen.next();
+    if (step.done) {
+      consumedThrough = step.value;
+      break;
+    }
+    const entry = step.value;
+    if (deadlineMs !== null && Date.now() > deadlineMs) {
+      // Out of time mid-batch: stop here, keep everything scanned
+      // so far, and resume from the last scanned entry's end - the
+      // un-scanned entry is retried by the next batch, so progress
+      // is kept and nothing is half-reported.
+      stoppedEarly = true;
+      break;
+    }
+    scanHeadEntry(state, entry.path, entry.content);
+    nextOffset = entry.nextOffset;
+    entriesThisBatch++;
+    emitZipBatchProgress(opts, state.scannedCount, zipState.totalEntries);
+    if (entriesThisBatch >= ZIP_BATCH_MAX_ENTRIES) {
+      stoppedEarly = true;
+      break;
+    }
+  }
+  if (!stoppedEarly) nextOffset = consumedThrough;
+  if (nextOffset >= zipState.endOffset) {
+    const head = await finishHeadScan(state, opts);
+    return { done: true, head, nextZipState: null, scannedThisBatch: state.scannedCount - scannedBefore };
+  }
+  const next: ZipResumeState = { nextOffset, totalEntries: zipState.totalEntries, endOffset: zipState.endOffset };
+  const intermediate: HeadPartial & { zipAccum?: HeadZipAccum } = {
+    owner,
+    repo,
+    branch: opts.branch,
+    headSha: opts.headSha,
+    filesScanned: state.scannedCount,
+    filesTotal: zipState.totalEntries,
+    treeTruncated: false,
+    tarballFallback: false,
+    secrets: [],
+    frameworks: [],
+    dependencies: [],
+    posture: [],
+    unpinnedCount: 0,
+    historyMethod: "git",
+    retainedIncomplete: state.retainedIncomplete,
+    allowlist: emptyAllowlistState(),
+    zipAccum: headScanStateToZipAccum(state),
+  };
+  return { done: false, head: intermediate, nextZipState: next, scannedThisBatch: state.scannedCount - scannedBefore };
+}
+
+function emitZipBatchProgress(opts: ZipHeadBatchOptions, scanned: number, total: number): void {
+  if (!opts.onProgress) return;
+  opts.onProgress({ ...emptyProgress(), step: "files", filesScanned: scanned, filesTotal: total });
+}
+
+/** HEAD chunk (Phase 9): everything the scan learns from the current
+ *  files, in one invocation - the pinned HEAD sha, the file list
+ *  (from the tarball itself - its entries ARE the tree, complete by
+ *  construction, unlike the recursive-tree API, which truncates
+ *  past ~71k entries, so for a repo like torvalds/linux the tarball
+ *  is the only complete list), HEAD secrets, frameworks,
+ *  dependencies, and posture.
+ *  This is the first chunk of every scan and the only chunk that
+ *  touches the file list: later chunks (history, assemble) never
+ *  re-fetch it. The caller keeps the returned partial and passes it
+ *  back at assemble time; the server never stores it.
+ *
+ *  Phase 15 (worker D): ZERO api.github.com calls on the happy
+ *  path. The branch and HEAD sha come from one git-protocol
+ *  info/refs request (resolveRemoteHead), and the file list comes
+ *  from the tarball itself - the recursive-tree API is fetched only
+ *  when the tarball is unavailable and the per-file fallback needs
+ *  a file list. Two transports, chosen by the download itself: the
+ *  whole-buffer tarball path for tarballs up to
+ *  TARBALL_BUFFER_SWITCH_BYTES (TechDirect's 1.7 MB tarball scans
+ *  this way, with the full file set kept for the usage search);
+ *  past that the streaming reader takes over (see
+ *  streamHeadFilesViaTarball) so the HEAD step cannot OOM the
+ *  function. Either way every non-skipped file is checked for
+ *  secrets - the transport only changes how the bytes arrive. */
+export async function scanHead(
+  owner: string,
+  repo: string,
+  options: ScanOptions = {},
+): Promise<HeadPartial> {
+  validateOwnerRepo(owner, repo);
+  const progress: ScanProgress = emptyProgress();
+  const emit = () => options.onProgress?.({ ...progress });
+  // Phase 16: time left to the loop deadline, recomputed at each
+  // sub-step so every timeout below is capped at what remains.
+  const remainingMs = () => (options.deadlineMs != null ? options.deadlineMs - Date.now() : null);
+  // Phase 15 (worker D): branch + HEAD sha over the git protocol -
+  // no REST repo-info call, no commits-list call. A missing or
+  // private repo answers 401 on info/refs, which resolveRemoteHead
+  // reports as not-found (same plain-English 404 as before); any
+  // other failure is an upstream 502. Nothing here guesses a branch.
+  const resolveRemaining = remainingMs();
+  const remoteHead = await resolveRemoteHead(
+    owner, repo,
+    resolveRemaining != null ? { timeoutMs: Math.min(12_000, Math.max(1_000, resolveRemaining)) } : {},
+  );
+  if (!remoteHead.ok) {
+    if (remoteHead.reason === "not-found") {
+      throw new ScanError(404, "not-found", "Repository not found (or it is private). GitSecure scans public repos only.");
+    }
+    if (remoteHead.reason === "timeout") {
+      throw new ScanError(504, "timeout", "GitHub took too long to answer. Try again.");
+    }
+    throw new ScanError(502, "upstream", "GitHub couldn't be reached. Try again in a bit.");
+  }
+  const branch = remoteHead.branch;
+  const headSha = remoteHead.headSha;
+  // Phase 15 (finding 1): the HEAD meta is known from here on, so a
+  // later fetch timeout can still return a resume cursor. The history
+  // method is optimistic "git": the git path is now bounded while it
+  // runs (history.ts PACK_MAX_BYTES), and the chunked driver flips
+  // the cursor to "api" if the git path fails - there is no size
+  // pre-check any more, because the size used to come from the REST
+  // repo-info call this scan no longer makes.
+  options.onHeadMeta?.({ branch, headSha, historyMethod: "git" });
+  // Whether the HEAD step is streaming the tarball (set below when
+  // the whole-buffer download trips its switch). The file list comes
+  // from the tarball either way; the tree API is fetched only if a
+  // tarball transport fails and the per-file fallback needs a list.
+  let streaming = false;
+  let chosen: { path: string; size?: number }[] = [];
+
+  // The accumulated HEAD state (see the shared-machinery note
+  // above): every file is scanned into it the moment its content
+  // arrives, and the post-pass runs once over it at the end.
+  // Phase 24 (tarball resume): restore the accumulated state from a
+  // previous timed-out head chunk when it is intact - same shape and
+  // strict validator as the zip accumulator, the pinned HEAD sha
+  // matches the sha just resolved, and the count the caller carries
+  // agrees with the accumulator. Anything else restarts from
+  // scratch: a half-written or mismatched resume is never trusted.
+  let state = createHeadScanState(owner, repo, branch, headSha, false);
+  let resumeSkip = 0;
+  let resumePaths: string[] = [];
+  if (options.resumeAccum != null && options.resumeScanned !== undefined) {
+    const restored = headZipAccumToState(owner, repo, branch, headSha, options.resumeAccum);
+    if (restored !== null && restored.scannedCount === options.resumeScanned) {
+      state = restored;
+      // The restored state was built streaming (the zip validator
+      // marks it so); the whole-buffer path below clears the flag
+      // when it takes over, so retention runs ungated there exactly
+      // as in a one-shot whole-buffer scan.
+      state.streaming = false;
+      resumeSkip = restored.scannedCount;
+      resumePaths = restored.scannedPaths;
+    }
+  }
+  // Cumulative base for this attempt: 0 on a fresh scan, the
+  // restored count on a resume. The local path sets below are
+  // seeded from it so the streaming fallback never re-fetches a
+  // file an earlier chunk already delivered, and the final file
+  // list covers every scanned file, not just this attempt's.
+  let resumeBase = state.scannedCount;
+  const streamedPaths: string[] = [...state.scannedPaths];
+  const scannedPaths = new Set<string>(state.scannedPaths);
+  // Phase 24: a timeout anywhere past this point keeps the scanned
+  // state instead of discarding it - the chunk driver returns it as
+  // an intermediate head and the next chunk resumes from it. The
+  // total is whatever file list is known at that moment (the whole
+  // tree once downloaded, 0 while the streaming path is still
+  // running - the total is unknown until the last entry arrives).
+  const toTimeoutPartial = (): HeadTimeoutPartialError =>
+    new HeadTimeoutPartialError(intermediateHeadFromState(state, chosen.length));
+  const finishOrPartial = async (): Promise<HeadPartial> => {
+    try {
+      return await finishHeadScan(state, options);
+    } catch (err) {
+      if (err instanceof ScanError && err.kind === "timeout") throw toTimeoutPartial();
+      throw err;
+    }
+  };
+  // Streaming mode: the tarball's own file list, in arrival order.
+  const onEntry = (path: string, content: string) => {
+    scannedPaths.add(path);
+    if (streaming) streamedPaths.push(path);
+    scanHeadEntry(state, path, content);
+    progress.filesScanned = state.scannedCount;
+    emit();
+  };
+  // Progress counts are cumulative across resume chunks, never
+  // reset: on a fresh scan the fetch counter reports download
+  // progress as today, and on a resume it holds at the restored
+  // count (the state count, which onEntry keeps current) until new
+  // files are scanned. The streaming transports call onCount right
+  // after onEntry, so the state count is current there too.
+  const onCount = (n: number) => {
+    progress.filesScanned = resumeBase > 0 ? state.scannedCount : n;
+    emit();
+  };
+  // The restored count is real progress already made - show it on
+  // the first progress line instead of 0 while the tarball
+  // re-downloads.
+  if (resumeBase > 0) {
+    progress.filesScanned = resumeBase;
+    emit();
+  }
+  // Phase 16: the whole-buffer paths parse + secret-scan the entire
+  // tree in memory after the download - CPU proportional to tree
+  // size, with no timeout of its own. If the loop deadline passes
+  // mid-parse, stop with the timeout the chunk driver turns into a
+  // resumable partial cursor, instead of running on past Vercel's
+  // 60 s ceiling and returning nothing. Checked after EVERY file:
+  // at 256 the check itself was cheap but a batch of huge files
+  // could overrun the deadline by tens of seconds before the next
+  // check, and at 16 a batch of pathological files still overran
+  // by 37 s (DefinitelyTyped: one chunk answered at 81 s, past the
+  // ceiling, on sixteen multi-megabyte .d.ts files). Date.now is
+  // near-free, so per-file costs nothing and bounds the overrun to
+  // a single file's synchronous scan - which no per-file check can
+  // interrupt, so one gigantic file can still overrun on its own.
+  // Phase 24: the loop also yields to the event loop every 128
+  // files, so the stream pump can flush the progress lines queued
+  // so far - without this the whole parse loop runs as one
+  // synchronous block and every line arrives in a single burst at
+  // the end (DefinitelyTyped: 573 lines in one burst at 204 s).
+  const HEAD_TIMEOUT_MESSAGE =
+    "The current-files download took too long, so this chunk stopped before finishing. Nothing was half-reported - run the scan again and it picks up from the start of the current-files step.";
+  let parseCount = 0;
+  const checkParseDeadlineAndYield = async () => {
+    parseCount++;
+    if (parseCount % 128 === 0) await new Promise((resolve) => setImmediate(resolve));
+    if (options.deadlineMs != null && Date.now() > options.deadlineMs) {
+      throw new ScanError(504, "timeout", HEAD_TIMEOUT_MESSAGE);
+    }
+  };
+
+  // Phase 11: the whole-buffer tarball path returns the full file
+  // set as a Map - kept so the usage search below can run over every
+  // scanned file. Streaming mode never holds the full set, so it
+  // stays null and usage searches the retained files instead.
+  // Phase 15 (worker D): tarball first - the file list comes from
+  // its entries, so the happy path makes no tree call at all. The
+  // recursive-tree API is a fallback only: it supplies the file list
+  // when a tarball transport fails and the per-file fallback needs
+  // one. (That is the one remaining REST call in the HEAD step, and
+  // it runs only on failure.)
+  const fetchTree = async () => {
+    try {
+      const tree = await ghJson<{ tree: { path: string; type: string; size?: number }[]; truncated?: boolean }>(
+        `${GH_API}/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+      );
+      state.treeTruncated = tree.truncated ?? false;
+      return tree.tree;
+    } catch (err) {
+      // Phase 24: a tree fetch that times out keeps the scanned
+      // state like any other head timeout, instead of discarding it.
+      if (err instanceof ScanError && err.kind === "timeout") throw toTimeoutPartial();
+      throw err;
+    }
+  };
+  try {
+    const tarballRemaining = remainingMs();
+    // Phase 24 (resume): a retry of a streaming head chunk skips
+    // the whole-buffer attempt - the switch threshold is 0, so the
+    // download trips to the streaming reader on the first chunk
+    // read instead of paying to download a 100 MB buffer that is
+    // then thrown away. The streaming reader below skips the
+    // already-scanned entries as they arrive.
+    const skipBufferPhase = (options.resumeStreaming ?? false) && resumeSkip > 0;
+    const full = await fetchHeadFilesViaTarball(
+      owner, repo, branch, onCount,
+      tarballRemaining != null ? Math.min(30_000, Math.max(500, tarballRemaining)) : 30_000,
+      skipBufferPhase ? 0 : TARBALL_BUFFER_SWITCH_BYTES,
+    );
+    state.headCorpus = full;
+    // The tarball is the complete file list - UNLIMITED, no slice,
+    // no count cap.
+    chosen = [...full.keys()]
+      .map((path) => ({ path }))
+      .sort((a, b) => priority(a.path) - priority(b.path) || a.path.localeCompare(b.path));
+    progress.filesTotal = chosen.length;
+    emit();
+    // Phase 24 (tarball resume): the retry re-downloads the tarball
+    // but skips the entries the previous chunk already scanned -
+    // same tarball order (Map insertion order), so the first N keys
+    // must match the recorded paths. A mismatch means the tarball
+    // changed under the same HEAD sha: discard the resume and scan
+    // from scratch rather than silently skipping the wrong files.
+    if (resumeSkip > 0) {
+      const keys = [...full.keys()];
+      const mismatch = resumePaths.length !== resumeSkip || keys.slice(0, resumeSkip).some((k, i) => k !== resumePaths[i]);
+      if (mismatch) {
+        state = createHeadScanState(owner, repo, branch, headSha, false);
+        state.headCorpus = full;
+        resumeSkip = 0;
+        resumePaths = [];
+        resumeBase = 0;
+        scannedPaths.clear();
+        streamedPaths.length = 0;
+        progress.filesScanned = 0;
+      }
+    }
+    let skipped = 0;
+    for (const [path, content] of full) {
+      if (skipped < resumeSkip) {
+        skipped++;
+        continue;
+      }
+      onEntry(path, content);
+      await checkParseDeadlineAndYield();
+    }
+  } catch (err) {
+    // Phase 15 (worker D): a tarball TIMEOUT is not a missing
+    // tarball - it propagates as the ScanError 504 the chunk driver
+    // turns into a resumable partial cursor, exactly like the
+    // streaming path. Only a genuinely unavailable tarball falls
+    // through to the per-file fallback below.
+    // Phase 24: the timeout now carries the scanned state with it
+    // (HeadTimeoutPartialError), so the chunk returns the partial
+    // instead of discarding everything scanned.
+    if (err instanceof ScanError && err.kind === "timeout") throw toTimeoutPartial();
+    // Phase 24: the trigger fired - the tarball predicts a HEAD
+    // step past the safe budget. The chunk driver (allowZipBatches)
+    // starts zip batches, but only when the host proves it honours
+    // Range requests: the probe costs one headers-only request and
+    // aborts before any body byte is read, so against codeload
+    // (which answers 200 to Range) it fails closed to the streaming
+    // path below, exactly as a one-shot caller behaves.
+    if (err instanceof TarballShouldUseZipError) {
+      if (options.allowZipBatches && (await probeZipRangeSupport(zipballUrl(owner, repo, branch)))) throw err;
+    } else if (!(err instanceof TarballTooLargeForBufferError)) {
+      // Tarball unavailable: the tree API (REST fallback) supplies
+      // the file list and files are fetched one by one - same files,
+      // just slower.
+      state.tarballFallback = true;
+      const allFiles = (await fetchTree()).filter((t) => t.type === "blob" && !isSkippable(t.path));
+      chosen = [...allFiles].sort((a, b) => priority(a.path) - priority(b.path) || a.path.localeCompare(b.path));
+      // UNLIMITED: the whole non-skipped tree, no slice, no count cap.
+      progress.filesTotal = chosen.length;
+      emit();
+      try {
+        const perFileRemaining = remainingMs();
+        // Phase 24 (tarball resume): the per-file fallback has no
+        // tarball order to skip by, so already-scanned files are
+        // filtered out by path before fetching - nothing is fetched
+        // or scanned twice. The usage corpus then falls back to the
+        // retained files plus the finding files, exactly as in the
+        // streaming and zip paths (the whole-buffer path is the only
+        // one that holds the full corpus).
+        const toFetch = resumeSkip > 0 ? chosen.filter((c) => !scannedPaths.has(c.path)) : chosen;
+        const full = await fetchHeadFiles(
+          owner, repo, branch, toFetch, onCount,
+          perFileRemaining != null ? { budgetMs: Math.max(500, perFileRemaining) } : undefined,
+        );
+        if (resumeSkip === 0) state.headCorpus = full;
+        for (const [path, content] of full) {
+          onEntry(path, content);
+          await checkParseDeadlineAndYield();
+        }
+      } catch (perFileErr) {
+        // Phase 24: a per-file fetch or parse timeout keeps the
+        // scanned state like any other head timeout.
+        if (perFileErr instanceof ScanError && perFileErr.kind === "timeout") throw toTimeoutPartial();
+        throw perFileErr;
+      }
+      progress.filesScanned = state.scannedCount;
+      progress.step = "history";
+      emit();
+      state.chosen = chosen;
+      return finishOrPartial();
+    }
+    // Past the buffer switch (or the trigger, with Range
+    // unsupported): stream the same tarball instead of buffering
+    // it - same files, bounded memory.
+    streaming = true;
+    state.streaming = true;
+    try {
+      const streamRemaining = remainingMs();
+      await streamHeadFilesViaTarball(owner, repo, branch, onEntry, {
+        onCount,
+        budgetMs: streamRemaining != null ? Math.max(500, streamRemaining) : 50_000,
+        // Phase 24 (tarball resume): skip the entries the previous
+        // chunk already scanned (header parsing only - no string
+        // built, no secret scan) and verify their paths against the
+        // recorded order as they pass.
+        ...(resumeSkip > 0 ? { skipEntries: resumeSkip, skipPaths: resumePaths } : {}),
+      });
+    } catch (streamErr) {
+      if (streamErr instanceof TarballResumeMismatchError && resumeSkip > 0) {
+        // The tarball's entry order changed for the same HEAD sha,
+        // so the skip is untrustworthy: restart the whole HEAD scan
+        // from scratch, once, with no resume state. The retry cannot
+        // hit this branch again (its resumeSkip is 0).
+        return scanHead(owner, repo, { ...options, resumeAccum: null, resumeScanned: undefined });
+      }
+      // Phase 24: a stream timeout keeps the scanned state like any
+      // other head timeout, instead of discarding it.
+      if (streamErr instanceof ScanError && streamErr.kind === "timeout") throw toTimeoutPartial();
+      state.tarballFallback = true;
+      // Per-file fallback needs a file list: fetch the tree now,
+      // and skip the files the tarball already delivered so
+      // nothing is scanned twice.
+      const remaining = (await fetchTree())
+        .filter((t) => t.type === "blob" && !isSkippable(t.path) && !scannedPaths.has(t.path))
+        .sort((a, b) => priority(a.path) - priority(b.path) || a.path.localeCompare(b.path));
+      const perFileRemaining = remainingMs();
+      try {
+        await streamHeadFilesPerFile(owner, repo, branch, remaining, onEntry, {
+          onCount,
+          budgetMs: perFileRemaining != null ? Math.max(500, perFileRemaining) : 50_000,
+        });
+      } catch (perFileErr) {
+        if (perFileErr instanceof ScanError && perFileErr.kind === "timeout") throw toTimeoutPartial();
+        throw perFileErr;
+      }
+    }
+    // The tarball is the complete file list in streaming mode - the
+    // tree is never consulted, so it cannot truncate the count.
+    chosen = streamedPaths
+      .map((path) => ({ path }))
+      .sort((a, b) => priority(a.path) - priority(b.path) || a.path.localeCompare(b.path));
+    progress.filesTotal = chosen.length;
+  }
+  progress.filesScanned = state.scannedCount;
+  progress.step = "history";
+  emit();
+  state.chosen = chosen;
+  return finishOrPartial();
+}
+
 
 export interface AssembleHistoryInput {
   findings: SecretFinding[];

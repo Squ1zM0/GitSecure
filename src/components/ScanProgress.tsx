@@ -21,10 +21,17 @@
 // a bad cursor or a moved HEAD restarts cleanly from the beginning
 // (saved progress is discarded and the page reloads once), and any
 // other failure offers a retry from the same cursor.
+//
+// Phase 24 (Option A): a HEAD chunk answers as newline-delimited
+// JSON, and this driver reads it incrementally (response.body reader
+// + TextDecoder, split on newlines) so the file count climbs live
+// while the chunk runs. A stream cut before its final line reads as
+// a network failure and retries from the cursor, same as a dropped
+// chunk response today. History and assemble chunks stay plain JSON.
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { historyRatePerMin, stepLabel, type ScanProgress as ScanProgressType } from "@/lib/progress";
+import { historyRatePerMin, readProgressStream, stepLabel, type ScanProgress as ScanProgressType } from "@/lib/progress";
 import { rateLimitPausedBody } from "@/lib/rate-limit";
 import { scanErrorCopy, scanErrorRetryLabel, type ScanErrorKind } from "@/lib/scan-error-copy";
 import { buildProvisionalReport } from "@/lib/provisional";
@@ -270,7 +277,9 @@ export default function ScanProgress({
       // (the HEAD chunk - the chunk endpoint only continues a scan
       // from a cursor); every chunk after that through
       // POST /api/scan/chunk. Both answer the same partial shape, so
-      // the loop treats them identically.
+      // the loop treats them identically - except a HEAD chunk, which
+      // answers as a newline-delimited JSON stream (Phase 24) that
+      // this loop reads incrementally below.
       for (;;) {
         if (stopped) return;
         let res: Response;
@@ -331,7 +340,37 @@ export default function ScanProgress({
           continue;
         }
         failures = 0;
-        const data = (await res.json()) as ChunkResponse;
+        // Phase 24: a HEAD chunk (the start route, or a head-stage
+        // chunk retry) answers as a newline-delimited JSON stream -
+        // read it incrementally so the file count climbs live, and
+        // handle its final result line exactly like the plain-JSON
+        // path below. History and assemble chunks stay plain JSON.
+        const streamsHead = isStart || (cursor !== null && cursorStage(cursor) === "head");
+        let data: ChunkResponse;
+        if (streamsHead) {
+          if (!res.body) {
+            if (fail("network")) return;
+            await new Promise((r) => setTimeout(r, 2000));
+            continue;
+          }
+          const streamed = await readProgressStream(res.body, (p) => {
+            if (!stopped) setProgress(p);
+          });
+          if (stopped) return;
+          // No result line: the stream was cut mid-way - a retryable
+          // network failure, same as a dropped chunk response today.
+          if (
+            streamed === null || typeof streamed !== "object" ||
+            !("status" in (streamed as Record<string, unknown>))
+          ) {
+            if (fail("network")) return;
+            await new Promise((r) => setTimeout(r, 2000));
+            continue;
+          }
+          data = streamed as ChunkResponse;
+        } else {
+          data = (await res.json()) as ChunkResponse;
+        }
         if (stopped) return;
         if (data.status === "done") {
           saveReport(sessionStorage, owner, repo, data.report, data.report.commit);

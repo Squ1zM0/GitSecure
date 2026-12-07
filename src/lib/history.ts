@@ -1317,6 +1317,136 @@ export interface GitHistoryOptions {
   maxPackBytes?: number;
 }
 
+/** Phase 24: the git.log + includeChanges parse, bounded.
+ *
+ *  `git.log({ includeChanges: true })` parses the WHOLE log before
+ *  the walk starts - commit objects first, then a tree walk per
+ *  commit for the changes - and nothing bounds it: on
+ *  vinta/awesome-python the parse alone is ~17.6 s for 3,350
+ *  commits, so a DefinitelyTyped history chunk (92k commits) blows
+ *  straight past the 60 s ceiling before it scans a single commit.
+ *  The walk below replaces that one call with an incremental
+ *  traversal that yields commits one at a time and stops at
+ *  deadlineMs, ending the chunk so the next one resumes from the
+ *  last scanned commit (see scanHistoryViaGit), instead of
+ *  running on. The traversal order is identical to
+ *  `git.log`'s (same tips queue, same age sort, same parent
+ *  expansion), and the per-commit changes come from the same tree
+ *  walk `git.log` runs internally (getChanges), computed lazily -
+ *  only for commits the walk actually scans, never for the skipped
+ *  prefix or for merge commits (which get no diff, like `git log
+ *  -p`). Skipping to a resume point therefore costs commit-object
+ *  reads only, not tree walks. One atomicity residual, stated
+ *  plainly: a single commit's tree walk cannot be interrupted
+ *  mid-walk - it is bounded by the tree size (one full-tree walk
+ *  for the root commit), not by the history size, and the deadline
+ *  is checked before and after it. */
+export interface LogWalkState {
+  /** True when the traversal stopped because deadlineMs passed
+   *  (as opposed to the consumer stopping early at a chunk boundary
+   *  or the log running out). The caller treats this as a chunk
+   *  boundary - the next chunk resumes from the last scanned
+   *  commit - never as a truncation. */
+  deadlineHit: boolean;
+  /** Commits yielded so far. */
+  yielded: number;
+}
+
+export interface LogWalkEntry {
+  oid: string;
+  parent: string[];
+  tree: string;
+}
+
+/** Yield commits newest-first from a cloned repo, in `git.log`
+ *  order, stopping at deadlineMs. The state object reports whether
+ *  the traversal stopped for the deadline (the caller then ends
+ *  the chunk - the next chunk resumes from the last scanned
+ *  commit) or ran out (the caller then knows history is
+ *  exhausted). With no deadlineMs the traversal is unbounded,
+ *  exactly like the old `git.log` call. */
+export async function* walkLogEntries(opts: {
+  dir: string;
+  ref: string;
+  cache: object;
+  deadlineMs?: number;
+  state: LogWalkState;
+}): AsyncGenerator<LogWalkEntry, void, void> {
+  const { dir, ref, cache, deadlineMs, state } = opts;
+  const tipOid = await git.resolveRef({ fs, dir, ref });
+  const tips = [await git.readCommit({ fs, dir, oid: tipOid, cache })];
+  const compareAge = (a: { commit: { committer: { timestamp: number } } }, b: { commit: { committer: { timestamp: number } } }) =>
+    a.commit.committer.timestamp - b.commit.committer.timestamp;
+  while (tips.length > 0) {
+    if (deadlineMs != null && Date.now() > deadlineMs) {
+      state.deadlineHit = true;
+      return;
+    }
+    const commit = tips.pop();
+    if (commit === undefined) break;
+    state.yielded++;
+    yield { oid: commit.oid, parent: commit.commit.parent ?? [], tree: commit.commit.tree };
+    // Add the parents of this commit to the queue, exactly as
+    // `git.log` does: read eagerly, dedupe by oid, sort by age so
+    // the next pop is the newest remaining commit. (A full clone
+    // has no shallow commits, so there is no shallow check here.)
+    for (const oid of commit.commit.parent ?? []) {
+      const parent = await git.readCommit({ fs, dir, oid, cache });
+      if (!tips.some((t) => t.oid === parent.oid)) tips.push(parent);
+    }
+    tips.sort(compareAge);
+  }
+}
+
+/** Empty-tree oid: the "parent" a root commit is diffed against
+ *  (same constant `git.log`'s getChanges uses). */
+const EMPTY_TREE_OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/** The changed files of one commit as [newOid, oldOid, filepath]
+ *  tuples - the same tree walk `git.log({ includeChanges: true })`
+ *  runs per commit, via the public `git.walk` (same implementation
+ *  underneath). Merge commits and the root commit are the caller's
+ *  business: pass the first parent, or null for the root. */
+export async function getCommitChanges(
+  dir: string,
+  cache: object,
+  commitOid: string,
+  parentOid: string | null,
+): Promise<Array<[string | null, string | null, string]>> {
+  const parent = parentOid ?? EMPTY_TREE_OID;
+  const changes = (await git.walk({
+    fs,
+    dir,
+    cache,
+    trees: [git.TREE({ ref: commitOid }), git.TREE({ ref: parent })],
+    map: async (filepath, [current, previous]) => {
+      const [currentType, previousType] = await Promise.all([
+        current && current.type(),
+        previous && previous.type(),
+      ]);
+      if (currentType === "tree") {
+        if (previous && previousType && previousType !== "tree") {
+          return [null, await previous.oid(), filepath];
+        }
+        return;
+      }
+      if (previousType === "tree") {
+        if (current) {
+          return [await current.oid(), null, filepath];
+        }
+        return;
+      }
+      const [newOid, oldOid] = await Promise.all([
+        current ? current.oid() : null,
+        previous ? previous.oid() : null,
+      ]);
+      if (newOid === oldOid) return;
+      return [newOid, oldOid, filepath];
+    },
+  })) as Array<[string | null, string | null, string]>;
+  return changes;
+}
+
 /** Full history over the git protocol, no REST API calls, no git binary.
  *  Clones (single branch, no checkout) into an ephemeral temp dir,
  *  walks `git.log` newest-first with includeChanges, diffs each commit
@@ -1324,9 +1454,14 @@ export interface GitHistoryOptions {
  *  get no diff - matching `git log -p`, which also shows no patch for
  *  a merge. The root commit is diffed against the empty tree, so a
  *  secret planted in the very first commit is found. Runs to the oldest
- *  commit: no commit cap, no time cap - only the emergency memory
- *  guard (HISTORY_MEMORY_GUARD_BYTES) can stop it early, and then the
- *  note says exactly what was not scanned. */
+ *  commit unless a chunk budget (maxCommits / budgetMs) or the loop
+ *  deadline (deadlineMs) stops it first - Phase 24 bounds the log
+ *  walk by deadlineMs, so a huge log ends the chunk at the deadline
+ *  instead of blowing the function ceiling, and the next chunk
+ *  resumes from the last scanned commit; only the emergency memory
+ *  guard (HISTORY_MEMORY_GUARD_BYTES) can still stop it without a
+ *  chunk boundary, and then the note says exactly what was not
+ *  scanned. */
 export async function scanHistoryViaGit(
   owner: string,
   repo: string,
@@ -1400,7 +1535,15 @@ export async function scanHistoryViaGit(
     // same TechDirect walk took ~40 s (packfile re-parsed per blob);
     // with it, ~4 s. The cache is per-scan and discarded with the dir.
     const cacheObj: Record<string, unknown> = {};
-    const commits = await git.log({ fs, dir, ref: branch, includeChanges: true, cache: cacheObj });
+    // Phase 24: the log is walked incrementally (walkLogEntries),
+    // not parsed whole by `git.log` - the parse used to sit outside
+    // every budget, so a DefinitelyTyped chunk blew the ceiling
+    // before scanning a single commit. The generator yields commits
+    // newest-first in `git.log` order and stops at deadlineMs; the
+    // state below tells the loop whether it stopped for the deadline
+    // (honest truncation) or ran out (history exhausted).
+    const logState: LogWalkState = { deadlineHit: false, yielded: 0 };
+    const logWalk = walkLogEntries({ dir, ref: branch, cache: cacheObj, deadlineMs: opts.deadlineMs, state: logState });
 
     const newBySha = new Map<string, SecretFinding[]>();
     const newBytesBySha = new Map<string, number>();
@@ -1434,7 +1577,15 @@ export async function scanHistoryViaGit(
       (opts.budgetMs != null && Date.now() - started > opts.budgetMs) ||
       (opts.deadlineMs != null && Date.now() > opts.deadlineMs);
 
-    for (const entry of commits) {
+    // Phase 24: the walk stops at the loop deadline too (not just
+    // at the per-file budget below): a deadline that expires while
+    // the walk is between commits ends the chunk here, with the
+    // commits scanned so far kept and the cursor resuming from the
+    // last fully scanned commit. Checked before the commit is
+    // counted, so the count never includes a commit that was not
+    // fully scanned.
+    let walkDeadlineHit = false;
+    for await (const entry of logWalk) {
       const oid = entry.oid;
       if (!pastResumePoint) {
         if (oid === opts.resumeAfterSha) pastResumePoint = true;
@@ -1466,9 +1617,30 @@ export async function scanHistoryViaGit(
         chunkStopped = true;
         break;
       }
+      if (opts.deadlineMs != null && Date.now() > opts.deadlineMs) {
+        walkDeadlineHit = true;
+        break;
+      }
       newOrder.push(oid);
-      const parents = entry.commit.parent ?? [];
-      const changes = entry.commit.changes ?? [];
+      const parents = entry.parent ?? [];
+      // Phase 24: changes are computed lazily, only for commits the
+      // walk actually scans - the skipped prefix costs commit reads
+      // only, and merge commits never pay for a tree walk they do
+      // not use. The deadline is checked before the walk: a single
+      // commit's tree walk is atomic (bounded by the tree size, not
+      // the history size - see the walkLogEntries note).
+      let changes: Array<[string | null, string | null, string]> = [];
+      if (parents.length <= 1) {
+        if (opts.deadlineMs != null && Date.now() > opts.deadlineMs) {
+          // The commit was already counted above: un-count it whole
+          // (rolled back like the memory guard below) so the cursor
+          // resumes from the last fully scanned commit.
+          newOrder.pop();
+          walkDeadlineHit = true;
+          break;
+        }
+        changes = await getCommitChanges(dir, cacheObj, oid, parents[0] ?? null);
+      }
       // Entries added for this commit are rolled back with it when
       // the memory guard discards the commit whole (below).
       const pendingBefore = pendingTriage.length;
@@ -1540,6 +1712,30 @@ export async function scanHistoryViaGit(
       newPatchBytes += commitBytes;
       opts.onProgress?.(progressBase + newOrder.length);
     }
+
+    // Phase 24 (corrected during integration - the first pass made
+    // this a truncation, which flaked the suite and was wrong for
+    // the product): the log walk hit the loop deadline (either the
+    // generator stopped producing commits, or the loop body saw the
+    // deadline between commits). The deadline is a per-invocation
+    // ceiling, not a per-scan budget, so expiring it ends the
+    // CHUNK, never the scan: the next chunk resumes from the last
+    // fully scanned commit with a fresh deadline, exactly like a
+    // walk-budget stop. Ending history here would report the scan
+    // incomplete when it can and should continue - and the same
+    // expiry was already a plain chunk boundary when the
+    // mid-commit budget check observed it, so the truncation shape
+    // made one event produce two different outcomes depending on
+    // which check saw the clock first. Only the emergency memory
+    // guard (and the 40 s / heap safety valve) still truncate: a
+    // new invocation cannot fix those. It must still be decided
+    // BEFORE the headMoved check below: a deadline that expires
+    // before the walk reaches the resume point means the walk
+    // stopped early, not that history moved - and the commits
+    // scanned so far are still kept and counted, unlike a moved
+    // HEAD.
+    const logDeadlineHit = logState.deadlineHit || walkDeadlineHit;
+    if (logDeadlineHit) chunkStopped = true;
 
     // Phase 9: the resume point is gone from the log - the repo's
     // history moved (force-push / rebase) since the scan started.
@@ -1626,6 +1822,10 @@ export async function scanHistoryViaGit(
     }
 
     let note: string | null = null;
+    // No note for a deadline-ended chunk: it is a boundary, not an
+    // end - the next chunk resumes from the last scanned commit, so
+    // there is nothing incomplete to report. Only a true truncation
+    // (safety guard below) carries the incomplete-history note.
     if (truncated) {
       const last = newOrder.length > 0 ? `${newOrder[newOrder.length - 1].slice(0, 7)}` : "none";
       note = `History scan stopped early at a safety guard (time or memory) after scanning ${newOrder.length} newest commit${newOrder.length === 1 ? "" : "s"} (through ${last}) - commits older than ${last} were not checked, so this report's history is incomplete.`;

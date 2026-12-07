@@ -4,18 +4,18 @@
   "owner": "Squ1zM0",
   "branch": "main",
   "commit": "fd35814ad7d9553723bdb21e82b4e714f200e0d5",
-  "score": 83,
-  "grade": "B",
+  "score": 66,
+  "grade": "C",
   "scoreDetail": {
-    "score": 83,
-    "grade": "B",
+    "score": 66,
+    "grade": "C",
     "secretsDeduction": 0,
     "secretsFullWeight": 0,
     "secretsHalfWeight": 0,
     "secretsExcluded": 0,
-    "wouldBeScore": 83,
+    "wouldBeScore": 66,
     "vulnDeduction": 8,
-    "postureDeduction": 9,
+    "postureDeduction": 26,
     "unpinnedDeduction": 0
   },
   "counts": {
@@ -24,16 +24,16 @@
     "vulnerabilities": 4,
     "frameworks": 0,
     "dependencies": 2,
-    "postureIssues": 3,
+    "postureIssues": 6,
     "filesScanned": 2802,
     "historyCommitsScanned": 62
   },
-  "summary": "Scan complete. No leaked secrets were found in the files scanned; 4 known vulnerabilities in dependencies; 3 security hygiene issues to fix. The full detail is in this report — no sign-in needed.",
-  "scannedAt": "2026-11-27T06:15:15.509Z",
+  "summary": "Scan complete. No leaked secrets were found in the files scanned; 4 known vulnerabilities in dependencies; 6 security hygiene issues to fix. The full detail is in this report - no sign-in needed.",
+  "scannedAt": "2026-12-06T23:54:36.225Z",
   "historyDepth": "Full history, newest first.",
   "limits": [
-    "Scanned all 2802 files in the tree (binary, dist, node_modules and .next skipped — generated/vendored paths, not source files).",
-    "History checked: 62 commits, newest first (git protocol — no git binary, no REST quota).",
+    "Scanned all 2802 files in the tree (binary, dist, node_modules and .next skipped - generated/vendored paths, not source files).",
+    "History checked: 62 commits, newest first (git protocol - no git binary, no REST quota).",
     "Public repos only. No secret is ever stored after the scan finishes, logged, or shown in full."
   ],
   "secrets": [],
@@ -102,13 +102,6 @@
   ],
   "posture": [
     {
-      "id": "no-security-md",
-      "title": "No SECURITY.md",
-      "severity": "low",
-      "detail": "There is no SECURITY.md telling people how to report a vulnerability.",
-      "fix": "Add a SECURITY.md with a contact address and a response timeframe."
-    },
-    {
       "id": "no-dependabot",
       "title": "No Dependabot config",
       "severity": "low",
@@ -121,6 +114,49 @@
       "severity": "medium",
       "detail": ".gitignore does not cover: .env, *.pem.",
       "fix": "Add .env, *.pem to .gitignore."
+    },
+    {
+      "id": "actions-script-injection",
+      "title": "Script injection in workflow run block",
+      "severity": "high",
+      "detail": ".github/workflows/network-validation.yml interpolates a GitHub expression (${{ ... }}) inside a run: block. An attacker who controls the interpolated value can inject shell commands that run with the workflow's permissions.",
+      "fix": "Pass the value through an environment variable (env:) instead of interpolating it into the run: script.",
+      "category": "actions",
+      "file": ".github/workflows/network-validation.yml",
+      "line": 44
+    },
+    {
+      "id": "no-security-md",
+      "title": "No SECURITY.md",
+      "severity": "low",
+      "detail": "There is no SECURITY.md, so someone who finds a vulnerability has no documented way to report it.",
+      "fix": "Add a SECURITY.md at the repo root or under .github/ with a contact address and a response timeframe.",
+      "category": "hygiene"
+    },
+    {
+      "id": "no-precommit-secret-scan",
+      "title": "No pre-commit secret scanning configured",
+      "severity": "low",
+      "detail": "The repo has no pre-commit secret scanning: no .pre-commit-config.yaml with a gitleaks, trufflehog, detect-secrets, secretlint, or SecretSentinel hook, and no .gitleaks.toml, .secrets.baseline, .secretsentinelignore, or secretlint config. A secret can be committed without anything catching it.",
+      "fix": "Add a pre-commit secret scanner, for example a gitleaks hook in .pre-commit-config.yaml, or a .gitleaks.toml config.",
+      "category": "hygiene"
+    },
+    {
+      "id": "workflow-missing-permissions-action--github-workflows-network-validation-yml-118",
+      "title": "Job uses a token-write action with no permissions block",
+      "severity": "medium",
+      "detail": ".github/workflows/network-validation.yml uses actions/github-script in job validate-contacts with no permissions block on the workflow or the job, so the token the action runs with keeps its broad default permissions.",
+      "fix": "Add a permissions block to the job (or the workflow) that grants only what the action needs, for example permissions: contents: write and pull-requests: write.",
+      "category": "actions",
+      "file": ".github/workflows/network-validation.yml",
+      "line": 118
     }
-  ]
+  ],
+  "allowlist": {
+    "present": false,
+    "file": ".gitsecure-allowlist.json",
+    "entries": [],
+    "suppressedTotal": 0,
+    "notes": []
+  }
 }

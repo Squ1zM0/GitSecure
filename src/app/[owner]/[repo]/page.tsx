@@ -22,6 +22,7 @@
 // page here; every other failure surfaces in the client driver with
 // the same words (see src/lib/scan-error-copy.ts).
 import type { Metadata } from "next";
+import { Suspense } from "react";
 import { validateOwnerRepo, ScanError } from "@/lib/scan";
 import { scanErrorCopy, scanErrorRetryLabel } from "@/lib/scan-error-copy";
 import { emptyProgress } from "@/lib/progress";
@@ -74,7 +75,18 @@ export async function generateMetadata({
 // awaiting `params` already makes this page render on demand.)
 export const maxDuration = 60;
 
-export default async function ReportPage({
+// Phase 24: the old loading interstitial is deleted - the scan
+// view below is the first thing that mounts. The loading file was
+// also the route's Suspense boundary, so the params-awaiting shell
+// below keeps its own inline boundary: without it the build tries to
+// prerender the page and fails on the dynamic params access. The
+// boundary resolves the moment params arrive (no scan work is
+// awaited server-side), so the shell still renders in well under a
+// second and the progress card is the progress surface. The shell
+// is exported so the Phase 16 worker-A test can render it directly:
+// renderToString renders a suspended boundary as its fallback, so
+// the test targets the shell the page mounts, not the boundary.
+export async function ReportShell({
   params,
 }: {
   params: Promise<{ owner: string; repo: string }>;
@@ -113,5 +125,17 @@ export default async function ReportPage({
       initial={emptyProgress()}
       provisional={null}
     />
+  );
+}
+
+export default function ReportPage({
+  params,
+}: {
+  params: Promise<{ owner: string; repo: string }>;
+}) {
+  return (
+    <Suspense fallback={null}>
+      <ReportShell params={params} />
+    </Suspense>
   );
 }

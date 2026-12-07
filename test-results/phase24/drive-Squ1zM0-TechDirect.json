@@ -1,0 +1,56 @@
+{
+  "owner": "Squ1zM0",
+  "repo": "TechDirect",
+  "startedAt": "2026-12-07T00:35:19.118Z",
+  "chunks": [
+    {
+      "chunk": 1,
+      "route": "start",
+      "httpStatus": 200,
+      "elapsedMs": 6386,
+      "progressLines": 12,
+      "firstProgressMs": 5685,
+      "lastProgressMs": 5685,
+      "resultAtMs": 6383,
+      "firstProgressFiles": 1,
+      "status": "partial",
+      "stage": "history",
+      "headScanned": null,
+      "filesScanned": 2802,
+      "filesTotal": 2802,
+      "progressStep": "history",
+      "headHasAccum": false,
+      "headFiles": 2802,
+      "note": null
+    },
+    {
+      "chunk": 2,
+      "route": "chunk",
+      "httpStatus": 200,
+      "elapsedMs": 10781,
+      "progressLines": 0,
+      "firstProgressMs": null,
+      "lastProgressMs": null,
+      "resultAtMs": null,
+      "firstProgressFiles": null,
+      "status": "partial",
+      "stage": "assemble",
+      "headScanned": 0,
+      "filesScanned": 2802,
+      "filesTotal": 2802,
+      "progressStep": "dependencies",
+      "headHasAccum": false,
+      "headFiles": 2802,
+      "note": null
+    },
+    {
+      "chunk": 3,
+      "route": "chunk",
+      "httpStatus": 429,
+      "elapsedMs": 1308,
+      "error": "{\"error\":\"GitHub's request limit was hit, so this scan couldn't run right now. Please try again in a few minutes.\",\"kind\":\"rate-limit\",\"resetAtMs\":1796605793000}"
+    }
+  ],
+  "done": false,
+  "chunksRun": 3
+}

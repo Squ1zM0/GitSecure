@@ -8,24 +8,26 @@
 //       URL https://git-secure.com/mcp everywhere it is hardcoded
 //       in code/docs (mcp-config.ts, the /mcp route comment, README),
 //       and a mobile fade/scroll hint on the snippet code blocks.
-//   11. Loading copy: "15–30 seconds" on loading.tsx and on the home
-//       scan-status line; the "nothing to click" line is kept.
-//       Phase 16: the claim is scoped to small repos - a large repo
-//       with a long history takes several minutes (live evidence:
-//       vinta/awesome-python took 16 minutes for 3,350 history
-//       commits, ~400/min), so the unscoped "usually takes 15–30
-//       seconds" must not appear anywhere.
+//   11. Loading copy: "15–30 seconds" on the home scan-status line;
+//       the "nothing to click" line is kept. Phase 16: the claim is
+//       scoped to small repos - a large repo with a long history
+//       takes several minutes (live evidence: vinta/awesome-python
+//       took 16 minutes for 3,350 history commits, ~400/min), so the
+//       unscoped "usually takes 15–30 seconds" must not appear
+//       anywhere. Phase 24: the loading screen itself is gone
+//       (loading.tsx deleted - the scan view mounts directly), so
+//       these checks assert the file is gone and the home line still
+//       scopes the claim.
 //   14. Home scan input: a visible <label> wired to the input;
 //       prefilled value and validation messages unchanged.
 //
 // No literal secret-pattern values anywhere in these checks.
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToString } from "react-dom/server";
 import React from "react";
 import NotFound from "../src/app/not-found";
-import Loading from "../src/app/[owner]/[repo]/loading";
 import McpSection from "../src/components/McpSection";
 import { MCP_SNIPPETS, MCP_URL } from "../src/lib/mcp-config";
 
@@ -78,13 +80,10 @@ const css = src("src/app/globals.css");
 check("mobile CSS fades the right edge of snippet code blocks", css.includes(".snippet pre") && css.includes("mask-image: linear-gradient(to right"));
 
 // --- 11. Loading copy ------------------------------------------------
-const loading = renderToString(React.createElement(Loading)).replace(/<!-- -->/g, "");
-check("loading screen says 15–30 seconds", loading.includes("15–30 seconds"));
-check("loading screen scopes 15–30 seconds to small repos", loading.includes("A small repo usually takes 15–30 seconds"));
-check("loading screen says large repos take several minutes", loading.includes("takes several minutes"));
-check("loading screen never makes the unscoped 15–30 second claim", !loading.includes("A full scan usually takes 15–30 seconds"));
-check("loading screen keeps the nothing-to-click line", loading.includes("there is nothing to click"));
-check("loading screen no longer promises about 15 seconds", !loading.includes("about 15 seconds"));
+// Phase 24: the loading screen is gone (loading.tsx deleted - the
+// scan view mounts directly), so there is no loading copy left to
+// scope; the claim survives only on the home scan-status line.
+check("loading screen file is gone (Phase 24)", !existsSync(join(process.cwd(), "src/app/[owner]/[repo]/loading.tsx")));
 const home = src("src/app/page.tsx");
 check("home scan-status scopes 15–30 seconds to small repos", home.includes("Small repos usually take 15–30 seconds; a large repo with a long history takes several minutes."));
 check("home scan-status never makes the unscoped 15–30 second claim", !home.includes("This usually takes 15–30 seconds."));
@@ -99,7 +98,7 @@ check("empty-input validation message unchanged", home.includes("Enter a repo to
 check("bad-format validation message unchanged", home.includes("Enter owner/repo - for example Squ1zM0/GitSecure."));
 check("scan-field label styled in the design system", css.includes(".scan-field label"));
 check("no literal secret-pattern values in the changed UI files", !/(sk_live|ghp_|AKIA|discord\.com\/api\/webhooks\/\d+\/)[A-Za-z0-9]/.test(
-  src("src/app/not-found.tsx") + src("src/components/McpSection.tsx") + src("src/app/page.tsx") + src("src/app/[owner]/[repo]/loading.tsx"),
+  src("src/app/not-found.tsx") + src("src/components/McpSection.tsx") + src("src/app/page.tsx"),
 ));
 
 console.log(failures === 0 ? "\nAll Phase 15 worker-C checks passed." : `\n${failures} check(s) FAILED.`);

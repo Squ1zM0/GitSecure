@@ -708,7 +708,7 @@ check("roll-all: the hero CSS puts the button top-right and full-width on phones
 // --- 6. No literal secret-pattern values in the UI files ------------
 const uiFiles = [
   "src/app/globals.css", "src/app/page.tsx", "src/app/layout.tsx",
-  "src/app/[owner]/[repo]/page.tsx", "src/app/[owner]/[repo]/loading.tsx",
+  "src/app/[owner]/[repo]/page.tsx",
   "src/components/ScoreDial.tsx", "src/components/ReportLists.tsx",
   "src/components/ReportView.tsx", "src/components/RollAllButton.tsx",
   "src/components/McpSection.tsx", "src/components/ScanProgress.tsx",

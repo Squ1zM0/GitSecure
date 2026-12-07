@@ -9,9 +9,17 @@
 // cursor it carries. Backward-compatible addition: no existing route
 // changes, no scan behaviour changes - advanceScan with a null cursor
 // is what the chunk route's callers already rely on per chunk.
+//
+// Phase 24 (Option A): the HEAD chunk answers as newline-delimited
+// JSON instead of one JSON body (see ../stream.ts) - each throttled
+// progress event becomes one line and the final line carries the
+// full AdvanceResult in exactly today's shape, so the file count
+// climbs live instead of sitting at 0 for the whole chunk. Errors
+// thrown before streaming starts answer as today's JSON error with
+// the same status and kind.
 import { NextResponse } from "next/server";
-import { advanceScan } from "@/lib/chunks";
-import { ScanError } from "@/lib/scan";
+import { advanceScan, HEAD_ATTEMPT_DEADLINE_MS } from "@/lib/chunks";
+import { scanErrorResponse, streamChunk } from "../stream";
 
 export const maxDuration = 60;
 
@@ -33,15 +41,16 @@ export async function POST(req: Request) {
     );
   }
   try {
-    const result = await advanceScan({ owner, repo, cursor: null });
-    return NextResponse.json(result);
+    // Phase 24: a real deadline from the request start, so this head
+    // attempt ends with a partial + cursor well under Vercel's 60 s
+    // ceiling instead of running until the function is killed
+    // mid-stream (see HEAD_ATTEMPT_DEADLINE_MS for the arithmetic).
+    // The deadline bounds the attempt, never the scan: the scan
+    // continues across chunks from the cursor.
+    return await streamChunk((onProgress) =>
+      advanceScan({ owner, repo, cursor: null, onProgress, deadlineMs: Date.now() + HEAD_ATTEMPT_DEADLINE_MS }),
+    );
   } catch (err) {
-    if (err instanceof ScanError) {
-      // Phase 15 (rate-limit recovery): the reset time travels with
-      // the error when GitHub said when the limit resets, so the
-      // client can say honestly how long to wait.
-      return NextResponse.json({ error: err.message, kind: err.kind, ...(err.resetAtMs !== undefined ? { resetAtMs: err.resetAtMs } : {}) }, { status: err.status });
-    }
-    return NextResponse.json({ error: "Scan failed. Try again in a bit.", kind: "unknown" }, { status: 500 });
+    return scanErrorResponse(err);
   }
 }

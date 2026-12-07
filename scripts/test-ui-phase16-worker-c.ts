@@ -2,13 +2,14 @@
 //
 // Covers the three Phase 16 worker-C fixes - no network:
 //   1. Honest timing copy: the "15–30 seconds" claim is scoped to
-//      small repos on the home scan-status line and the loading
-//      screen, and the live progress card shows a history pace
-//      measured from real chunk progress (historyRatePerMin) or the
-//      no-number "large repos take longer" wording - never an
-//      invented estimate. Live evidence: vinta/awesome-python took
-//      16 minutes for 3,350 history commits while the page claimed
-//      "usually takes 15–30 seconds".
+//      small repos on the home scan-status line, and the live
+//      progress card shows a history pace measured from real chunk
+//      progress (historyRatePerMin) or the no-number "large repos
+//      take longer" wording - never an invented estimate. Live
+//      evidence: vinta/awesome-python took 16 minutes for 3,350
+//      history commits while the page claimed "usually takes 15–30
+//      seconds". Phase 24: the loading screen is gone (loading.tsx
+//      deleted - the scan view mounts directly).
 //   2. Footer contradiction: a provisional report must not show a 0
 //      vulnerability count for a check that has not run yet (the OSV
 //      check runs at assemble time). The vulnerabilities section, the
@@ -25,11 +26,10 @@
 // NO literal secret-pattern values anywhere in this file
 // (grep-verified; see the check at the end).
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToString } from "react-dom/server";
 import React from "react";
-import Loading from "../src/app/[owner]/[repo]/loading";
 import ReportView from "../src/components/ReportView";
 import ScanProgress from "../src/components/ScanProgress";
 import { adjustedExplainScore } from "../src/components/ScoreDial";
@@ -87,14 +87,14 @@ check(
 check("both score templates use the article helper, not a hard-coded 'a'", src("src/lib/score.ts").includes("is ${gradeWordWithArticle(grade)} score") && src("src/components/ScoreDial.tsx").includes("is ${gradeWordWithArticle(grade)} score"));
 
 // --- 1. Honest timing copy -------------------------------------------
-const loading = render(React.createElement(Loading));
-check("loading screen scopes 15–30 seconds to small repos", loading.includes("A small repo usually takes 15–30 seconds"));
-check("loading screen says large repos take several minutes", loading.includes("A large repo with a long history takes several minutes"));
-check("loading screen never makes the unscoped 15–30 second claim", !loading.includes("A full scan usually takes 15–30 seconds"));
+// Phase 24: the loading screen is gone (loading.tsx deleted - the
+// scan view mounts directly), so there is no loading copy left to
+// scope; the claim survives only on the home scan-status line.
+check("loading screen file is gone (Phase 24)", !existsSync(join(ROOT, "src/app/[owner]/[repo]/loading.tsx")));
 const home = src("src/app/page.tsx");
 check("home scan-status scopes 15–30 seconds to small repos", home.includes("Small repos usually take 15–30 seconds; a large repo with a long history takes several minutes."));
 check("home scan-status never makes the unscoped 15–30 second claim", !home.includes("This usually takes 15–30 seconds."));
-check("no unscoped 15–30 second claim anywhere in src", !src("src/app/page.tsx").includes("This usually takes 15–30 seconds") && !src("src/app/[owner]/[repo]/loading.tsx").includes("A full scan usually takes 15–30 seconds") && !src("src/components/ScanProgress.tsx").includes("usually takes 15–30 seconds"));
+check("no unscoped 15–30 second claim anywhere in src", !src("src/app/page.tsx").includes("This usually takes 15–30 seconds") && !src("src/components/ScanProgress.tsx").includes("usually takes 15–30 seconds"));
 
 // --- 1b. Measured history pace (pure function) -----------------------
 check("historyRatePerMin: 400 commits in 60 s is 400/min (the observed iPhone pace)", historyRatePerMin(400, 60) === 400);

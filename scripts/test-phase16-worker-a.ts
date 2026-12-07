@@ -26,7 +26,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToString } from "react-dom/server";
 import React from "react";
-import ReportPage from "../src/app/[owner]/[repo]/page";
+import { ReportShell } from "../src/app/[owner]/[repo]/page";
 import ScanProgress from "../src/components/ScanProgress";
 import { scanErrorCopy, scanErrorRetryLabel } from "../src/lib/scan-error-copy";
 import { emptyProgress } from "../src/lib/progress";
@@ -51,6 +51,7 @@ check("report page still validates the owner/repo name server-side", page.includ
 check("report page bad-format state keeps the retry button", page.includes("RetryScanButton"));
 check("report page bad-format state still offers 'Scan another repo'", page.includes("Scan another repo"));
 check("report page renders on demand via params (no prerender)", page.includes("await params") && !page.includes("export const dynamic"));
+check("report page mounts the shell inside a Suspense boundary (prerender)", page.includes("<Suspense fallback={null}>") && page.includes("<ReportShell params={params} />"));
 check("report page has no sign-in copy", !/sign in/i.test(page));
 
 // --- 2. Shared error copy: exact Phase 15 words -----------------------
@@ -126,22 +127,33 @@ check("fresh shell shows honest zero counts, not a bare spinner", shellHtml.incl
 check("fresh shell shows no resume line (nothing saved yet)", !shellHtml.includes("Resumed"));
 check("fresh shell shows no invented per-minute rate", !shellHtml.includes(" a minute"));
 
-// The page component is async, so its renders run inside main() at the
-// end of this file (tsx runs this script as CommonJS, where top-level
-// await is not supported).
+// The shell is async, so its renders run inside main() at the end
+// of this file (tsx runs this script as CommonJS, where top-level
+// await is not supported). The renders target ReportShell directly,
+// not the default page export: the page wraps the shell in a
+// Suspense boundary (the loading file was the route's boundary
+// until Phase 24 deleted it), and renderToString renders a
+// suspended boundary as its fallback - the shell is what the page
+// mounts the moment params arrive, and the boundary itself is
+// guarded by a source check above.
 async function checkPageRenders() {
-  const pageHtml = render(await ReportPage({ params: Promise.resolve({ owner: "vinta", repo: "awesome-python" }) }));
+  const pageHtml = render(await ReportShell({ params: Promise.resolve({ owner: "vinta", repo: "awesome-python" }) }));
   check("report page renders the scanning shell immediately", pageHtml.includes("Scanning vinta/awesome-python"));
-  const badPageHtml = render(await ReportPage({ params: Promise.resolve({ owner: "bad owner!", repo: "awesome-python" }) }));
+  const badPageHtml = render(await ReportShell({ params: Promise.resolve({ owner: "bad owner!", repo: "awesome-python" }) }));
   check("bad owner name still gets the server-side error page", badPageHtml.includes("That doesn&#x27;t look like a valid repo") || badPageHtml.includes("That doesn't look like a valid repo"));
   check("bad owner page offers a retry", badPageHtml.includes("Retry this scan"));
 }
 
 // --- 4. New routes ------------------------------------------------------
 const startRoute = src("src/app/api/scan/start/route.ts");
-check("start route runs exactly one fresh chunk", startRoute.includes("advanceScan({ owner, repo, cursor: null })"));
-check("start route returns the scan error kind", startRoute.includes("kind: err.kind"));
-check("start route passes the reset time through on errors", startRoute.includes("resetAtMs"));
+const streamTs = src("src/app/api/scan/stream.ts");
+// Phase 24: the start route streams the HEAD chunk through the
+// shared streamChunk helper (stream.ts), and errors through the
+// shared scanErrorResponse helper, which carries kind and resetAtMs
+// - the properties are the same, only their home moved.
+check("start route runs exactly one fresh chunk", (startRoute.match(/advanceScan\(/g) || []).length === 1 && startRoute.includes("cursor: null") && startRoute.includes("streamChunk("));
+check("start route returns the scan error kind", startRoute.includes("scanErrorResponse(err)") && streamTs.includes("kind: err.kind"));
+check("start route passes the reset time through on errors", startRoute.includes("scanErrorResponse(err)") && streamTs.includes("resetAtMs: err.resetAtMs"));
 const tipRoute = src("src/app/api/scan/[owner]/[repo]/tip/route.ts");
 check("tip route resolves the live tip over the git protocol", tipRoute.includes("resolveRemoteHead(owner, repo)"));
 check("tip route answers the branch and HEAD sha", tipRoute.includes("headSha: tip.headSha"));

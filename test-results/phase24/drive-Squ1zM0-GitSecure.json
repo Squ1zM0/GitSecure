@@ -1,0 +1,69 @@
+{
+  "owner": "Squ1zM0",
+  "repo": "GitSecure",
+  "startedAt": "2026-12-07T00:34:11.979Z",
+  "chunks": [
+    {
+      "chunk": 1,
+      "route": "start",
+      "httpStatus": 200,
+      "elapsedMs": 40271,
+      "progressLines": 5,
+      "firstProgressMs": 21579,
+      "lastProgressMs": 22136,
+      "resultAtMs": 40270,
+      "firstProgressFiles": 1,
+      "status": "partial",
+      "stage": "history",
+      "headScanned": null,
+      "filesScanned": 415,
+      "filesTotal": 415,
+      "progressStep": "history",
+      "headHasAccum": false,
+      "headFiles": 415,
+      "note": null
+    },
+    {
+      "chunk": 2,
+      "route": "chunk",
+      "httpStatus": 200,
+      "elapsedMs": 18646,
+      "progressLines": 0,
+      "firstProgressMs": null,
+      "lastProgressMs": null,
+      "resultAtMs": null,
+      "firstProgressFiles": null,
+      "status": "partial",
+      "stage": "assemble",
+      "headScanned": 0,
+      "filesScanned": 415,
+      "filesTotal": 415,
+      "progressStep": "dependencies",
+      "headHasAccum": false,
+      "headFiles": 415,
+      "note": null
+    },
+    {
+      "chunk": 3,
+      "route": "chunk",
+      "httpStatus": 200,
+      "elapsedMs": 4174,
+      "progressLines": 0,
+      "firstProgressMs": null,
+      "lastProgressMs": null,
+      "resultAtMs": null,
+      "firstProgressFiles": null,
+      "status": "done",
+      "report": {
+        "score": 100,
+        "grade": "A",
+        "secrets": 59,
+        "vulns": 0,
+        "posture": 0,
+        "historyCommits": "Full history, newest first."
+      }
+    }
+  ],
+  "done": true,
+  "chunksRun": 3
+}

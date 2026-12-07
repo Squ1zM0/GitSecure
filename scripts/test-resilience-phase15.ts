@@ -156,7 +156,11 @@ check("other errors keep 'Retry this scan'", errorCopySrc.includes('"Retry this 
 check("ScanProgress terminal errors use the matching retry label", scanProgress.includes("scanErrorRetryLabel(terminalError.kind)"));
 check("RetryScanButton accepts a label prop", src("src/components/RetryScanButton.tsx").includes("label"));
 const chunkRoute = src("src/app/api/scan/chunk/route.ts");
-check("chunk route passes the reset time through on errors", chunkRoute.includes("resetAtMs"));
+const streamTs = src("src/app/api/scan/stream.ts");
+// Phase 24: the chunk route answers errors through the shared
+// scanErrorResponse helper (stream.ts), which carries kind and
+// resetAtMs - the property is the same, only its home moved.
+check("chunk route passes the reset time through on errors", chunkRoute.includes("scanErrorResponse(err)") && streamTs.includes("resetAtMs: err.resetAtMs"));
 const scanRoute = src("src/app/api/scan/[owner]/[repo]/route.ts");
 check("scan API route passes the reset time through on errors", scanRoute.includes("resetAtMs"));
 check("scan.ts captures the reset time from GitHub's rate-limit response", src("src/lib/scan.ts").includes("parseResetAtMs(res.headers)"));

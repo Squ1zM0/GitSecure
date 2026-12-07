@@ -42,10 +42,18 @@ import {
   dedupeSecrets,
   fetchHeadSha,
   scanHead,
+  scanHeadZipBatch,
   scanHistoryPatchFallback,
   ScanError,
+  HeadTimeoutPartialError,
+  headResumeAccumToState,
+  TarballShouldUseZipError,
   validateOwnerRepo,
+  type HeadZipAccum,
+  type ZipResumeState,
 } from "./scan";
+import { ZipError } from "./zipball";
+import type { RegistryFetcher } from "./phantom-pwned";
 import type { FullReport, HeadPartial, SecretFinding } from "./types";
 
 /** Fast-path wait: how long one request drives chunks before answering
@@ -71,8 +79,34 @@ export const FAST_PATH_WAIT_MS = 50_000;
  *  was too big: the report page took 52.8–63.6 s on
  *  vinta/awesome-python and the stream was cut at 60 s
  *  (test-results/phase16/repro.md). The 202 + cursor contract is
- *  unchanged: a scan that outruns 40 s answers 202 and resumes. */
+ *  unchanged: a scan that outruns 40 s answers 202 and resumes.
+ *  Phase 24: the log parse is no longer uncapped - the git-history
+ *  walk is an incremental traversal (history.ts walkLogEntries)
+ *  that stops at deadlineMs and ends the chunk (the next chunk
+ *  resumes from the last scanned commit), so the worst late chunk
+ *  is now the clone (which aborts at the deadline) plus the walk
+ *  up to the deadline. The start floor below is kept as margin:
+ *  the arithmetic above still bounds the invocation. */
 export const API_FAST_PATH_WAIT_MS = 40_000;
+/** Phase 24: wall-clock deadline for ONE head attempt on the start
+ *  and chunk routes (both pass Date.now() + this as deadlineMs, so
+ *  every head attempt ends with a partial + cursor instead of being
+ *  killed mid-stream). 40 s: cold start runs 1-3 s, the head attempt
+ *  itself is capped at 40 s from the request start (the tarball
+ *  download is capped by the time left, the streaming budget is
+ *  capped the same way, the parse loop stops at the deadline), and
+ *  serialising the intermediate head plus flushing the stream takes
+ *  a few seconds - so the attempt lands around 45-50 s wall, under
+ *  Vercel's 60 s ceiling with about 10 s of margin (the one
+ *  uncapped piece is the synchronous gunzip + tar parse of a
+ *  sub-100 MB tarball, seconds, inside that margin). Measured
+ *  anchors: torvalds/linux first progress at 31.2 s (the
+ *  whole-buffer download to the 100 MB switch) with the full head
+ *  at 53.6 s, and the pre-deadline start route totalling 80.3 s -
+ *  past the ceiling, so it was killed and retried from scratch.
+ *  The deadline bounds the ATTEMPT, never the scan: the scan
+ *  continues across chunks from the cursor. */
+export const HEAD_ATTEMPT_DEADLINE_MS = 40_000;
 /** History commits per chunk on the GitHub API path (10 commits ≈ 11
  *  REST calls - a few chunks fit the unauthenticated quota). */
 export const API_HISTORY_CHUNK_COMMITS = 10;
@@ -135,6 +169,11 @@ export interface AdvanceInput {
    *  per-chunk budget below falls back to its old fixed value, so
    *  behaviour there is unchanged. */
   deadlineMs?: number;
+  /** Phase 24, test-only: registry fetcher for the phantom / omni
+   *  post-pass steps (they default to the global fetch; tests pass
+   *  a stub so the offline suite stays deterministic). Production
+   *  callers never pass this. */
+  fetchRegistry?: RegistryFetcher;
   onProgress?: (p: ScanProgress) => void;
 }
 
@@ -155,23 +194,43 @@ function headMovedError(): ScanError {
  *  with a cursor still at the "head" stage, so ScanProgress mounts,
  *  the live progress (files scanned before the stall, if any) is
  *  kept, and the next chunk retries the HEAD chunk from its cursor.
- *  The cursor format, chunk API shapes, and scoring are unchanged:
- *  a head-stage cursor is a normal cursor the driver already
- *  understands, and the retry re-runs scanHead from scratch - the
- *  timed-out attempt scanned files but kept no partial HEAD, so
- *  there is nothing half-reported to carry forward. When the timeout
- *  hits before the HEAD meta is known (the repo-info fetch itself
- *  stalled) there is no sha to pin a cursor to, so it still throws -
- *  nothing was scanned yet, and the page-level error state offers a
- *  "Retry this scan" button for exactly that case. */
+ *  The cursor format, chunk API shapes, and scoring are unchanged.
+ *  Phase 24: the retry no longer re-runs scanHead from scratch -
+ *  a timeout after files were scanned carries the intermediate head
+ *  (HeadTimeoutPartialError), so the partial keeps the scanned
+ *  state and the next chunk resumes from it (see
+ *  tarballResumeFromHead below). Only a timeout before the HEAD
+ *  meta is known still throws - nothing was scanned yet, and the
+ *  page-level error state offers a "Retry this scan" button for
+ *  exactly that case. */
 async function headChunkOrTimeoutPartial(
   owner: string,
   repo: string,
   onProgress?: (p: ScanProgress) => void,
   deadlineMs?: number,
+  // Phase 24: when true, scanHead may answer TarballShouldUseZipError
+  // (the tarball predicts a HEAD step past the safe budget) instead
+  // of downloading it. The caller then starts zip batches. False
+  // (the zip fallback path) means the trigger routes to the streaming
+  // path instead, so a zip batch that cannot run never loops back
+  // into itself.
+  allowZipBatches: boolean = true,
+  // Phase 24 (tarball resume): the accumulated state from a previous
+  // timed-out head chunk, validated by the caller against the cursor.
+  // Null (or absent) means a fresh scan from the first file.
+  // `streaming` is true when that chunk already proved the tarball
+  // takes the streaming path (see headResumeWasStreaming below) -
+  // the retry then skips the whole-buffer attempt (scanHead's
+  // resumeStreaming option).
+  resume?: { accum: HeadZipAccum | null; scanned: number; discarded: boolean; streaming: boolean },
+  // Phase 24, test-only: registry fetcher for the phantom / omni
+  // post-pass steps (see AdvanceInput.fetchRegistry). Production
+  // callers never pass this.
+  fetchRegistry?: RegistryFetcher,
 ): Promise<
   | { head: HeadPartial }
   | { partial: AdvanceResult & { status: "partial" } }
+  | { useZip: { branch: string; headSha: string; bytes: number; predictedSeconds: number } }
 > {
   let lastProgress: ScanProgress = emptyProgress();
   // A holder object, not a bare `let`: TypeScript narrows a `let`
@@ -182,6 +241,11 @@ async function headChunkOrTimeoutPartial(
   try {
     const head = await scanHead(owner, repo, {
       deadlineMs,
+      allowZipBatches,
+      ...(fetchRegistry !== undefined ? { fetchRegistry } : {}),
+      ...(resume !== undefined && resume.accum !== null
+        ? { resumeAccum: resume.accum, resumeScanned: resume.scanned, resumeStreaming: resume.streaming }
+        : {}),
       onProgress: (p) => {
         lastProgress = p;
         onProgress?.(p);
@@ -192,6 +256,63 @@ async function headChunkOrTimeoutPartial(
     });
     return { head };
   } catch (err) {
+    // Phase 24: the trigger fired and the host proved it honours
+    // Range requests (scanHead probes before throwing) - the caller
+    // starts zip batches from this meta. The meta is always known
+    // here: it fires before the tarball fetch.
+    if (err instanceof TarballShouldUseZipError) {
+      const meta = headMetaRef.current;
+      if (meta === null) throw err;
+      return { useZip: { branch: meta.branch, headSha: meta.headSha, bytes: err.bytes, predictedSeconds: err.predictedSeconds } };
+    }
+    // Phase 24: the timeout after files were scanned carries the
+    // intermediate head, so the partial keeps the scanned state
+    // and the next chunk resumes from it (see
+    // tarballResumeFromHead below). A timeout with zero files
+    // scanned has nothing to keep - an empty accumulator is not
+    // progress - so it falls through to the old no-progress shape
+    // below (head null), exactly as before this phase.
+    if (err instanceof HeadTimeoutPartialError && err.head.filesScanned > 0) {
+      const head = err.head;
+      const scanned = head.filesScanned;
+      const restartNote =
+        resume !== undefined && resume.discarded
+          ? "The saved current-files progress could not be used, so the current-files step restarted from the beginning. "
+          : "";
+      const note =
+        restartNote +
+        (scanned > 0
+          ? `The current-files step ran out of time after ${scanned.toLocaleString("en-US")} file${scanned === 1 ? "" : "s"} - the scan picks up from there on the next chunk instead of starting over.`
+          : "The current-files download timed out, so this chunk stopped before finishing. Nothing was half-reported; the scan picks up from the start of the current-files step.");
+      const cursorData: ScanCursorData = {
+        v: 1,
+        owner,
+        repo,
+        branch: head.branch,
+        headSha: head.headSha,
+        stage: "head",
+        historyMethod: head.historyMethod,
+        histScanned: 0,
+        histResumeAfter: null,
+        histPage: 1,
+        histIdx: 0,
+        histPageShas: [],
+        histDone: false,
+        histStop: null,
+        histNote: null,
+        headScanned: scanned,
+      };
+      const partial = partialFrom(cursorData, head, note);
+      const result: AdvanceResult & { status: "partial" } = {
+        status: "partial",
+        cursor: encodeCursor(cursorData),
+        partial,
+        chunkFindings: [],
+        progress: partial.progress,
+        note,
+      };
+      return { partial: result };
+    }
     if (!(err instanceof ScanError) || err.kind !== "timeout" || headMetaRef.current === null) throw err;
     const meta = headMetaRef.current;
     const scanned = lastProgress.filesScanned;
@@ -215,6 +336,7 @@ async function headChunkOrTimeoutPartial(
       histDone: false,
       histStop: null,
       histNote: null,
+      headScanned: 0,
     };
     const partial = partialFrom(cursorData, null, note);
     partial.progress = lastProgress;
@@ -280,6 +402,13 @@ export function isUsableHead(head: unknown, cursor: ScanCursorData): head is Hea
   if (typeof head !== "object" || head === null) return false;
   const h = head as Record<string, unknown>;
   if (h.owner !== cursor.owner || h.repo !== cursor.repo || h.branch !== cursor.branch || h.headSha !== cursor.headSha) return false;
+  // Phase 24: an intermediate zip head carries `zipAccum` and empty
+  // result arrays - it is not a finished HEAD partial. Never
+  // assemble from it; re-derive server-side like any other unusable
+  // head. The same holds for an intermediate tarball head, which
+  // carries `headAccum` instead.
+  if (h.zipAccum !== undefined) return false;
+  if (h.headAccum !== undefined) return false;
   if (!Array.isArray(h.secrets) || !Array.isArray(h.frameworks) || !Array.isArray(h.dependencies) || !Array.isArray(h.posture)) return false;
   if (typeof h.filesScanned !== "number" || !Number.isFinite(h.filesScanned)) return false;
   if (typeof h.filesTotal !== "number" || !Number.isFinite(h.filesTotal)) return false;
@@ -287,6 +416,180 @@ export function isUsableHead(head: unknown, cursor: ScanCursorData): head is Hea
   if (typeof h.treeTruncated !== "boolean" || typeof h.tarballFallback !== "boolean" || typeof h.retainedIncomplete !== "boolean") return false;
   if (h.historyMethod !== "git" && h.historyMethod !== "api") return false;
   return true;
+}
+
+/** The HEAD chunk finished: the scan moves to history with a fresh
+ *  history cursor. Shared by the one-shot and zip-batch HEAD paths. */
+function headComplete(head: HeadPartial): AdvanceResult {
+  const next = initialHistoryCursor(head);
+  const partial = partialFrom(next, head, null);
+  return { status: "partial", cursor: encodeCursor(next), partial, chunkFindings: [], progress: partial.progress, note: null };
+}
+
+/** A head-stage cursor carrying the zip resume state for the next
+ *  batch. The history fields are zeroed: history has not started. */
+function zipHeadCursor(
+  base: { owner: string; repo: string; branch: string; headSha: string; historyMethod: "git" | "api" },
+  zipState: ZipResumeState,
+): ScanCursorData {
+  return {
+    v: 1,
+    owner: base.owner,
+    repo: base.repo,
+    branch: base.branch,
+    headSha: base.headSha,
+    stage: "head",
+    historyMethod: base.historyMethod,
+    histScanned: 0,
+    histResumeAfter: null,
+    histPage: 1,
+    histIdx: 0,
+    histPageShas: [],
+    histDone: false,
+    histStop: null,
+    histNote: null,
+    zipMode: true,
+    zipNextOffset: zipState.nextOffset,
+    zipTotalEntries: zipState.totalEntries,
+    zipEndOffset: zipState.endOffset,
+  };
+}
+
+/** One zip-batch HEAD chunk (Phase 24, Option B). `zipState` null
+ *  starts the scan (central directory fetch); otherwise the batch
+ *  resumes from the cursor's offset into the accumulator the caller
+ *  carries in `accumHead`. Failure modes, all honest:
+ *  - transport ZipError (no 206, short read, aborted fetch): the
+ *    chunk returns a partial with the SAME cursor and the caller's
+ *    head unchanged, so the next chunk retries the same batch. On
+ *    the first batch there is no cursor yet, so the partial is a
+ *    plain head-stage cursor and the next chunk retries the HEAD
+ *    step from its start.
+ *  - parse/unsupported ZipError (corrupt or unsupported archive):
+ *    the scan falls back to the one-shot tarball path for this
+ *    chunk (allowZipBatches false, so it cannot loop back here).
+ *  - a carried accumulator that is missing or malformed: the zip
+ *    scan restarts from batch 0 (scanHeadZipBatch decides that),
+ *    and the note says the saved progress could not be used. */
+async function zipHeadChunk(
+  owner: string,
+  repo: string,
+  input: AdvanceInput,
+  branch: string,
+  headSha: string,
+  zipState: ZipResumeState | null,
+  accumHead: HeadPartial | null,
+): Promise<AdvanceResult> {
+  const accum = accumHead !== null ? ((accumHead as HeadPartial & { zipAccum?: unknown }).zipAccum ?? null) : null;
+  const restarted = zipState !== null && accum === null;
+  const noteForRestart = restarted
+    ? "The saved current-files progress could not be used, so the current-files step restarted from the beginning."
+    : null;
+  try {
+    const result = await scanHeadZipBatch(owner, repo, {
+      branch,
+      headSha,
+      zipState,
+      // Strictly validated inside scanHeadZipBatch
+      // (headZipAccumToState): a malformed accumulator restarts the
+      // zip scan from batch 0 instead of being trusted.
+      accum: accum as HeadZipAccum | null,
+      deadlineMs: input.deadlineMs,
+      onProgress: input.onProgress,
+    });
+    if (result.done) {
+      if (noteForRestart) {
+        // The final batch finished after a restart: the head is
+        // complete, but the caller deserves to know the earlier
+        // progress was lost.
+        const completed = headComplete(result.head);
+        if (completed.status === "partial") completed.partial.note = noteForRestart;
+        return completed;
+      }
+      return headComplete(result.head);
+    }
+    const nextZipState = result.nextZipState;
+    if (nextZipState === null) throw new Error("zip batch ended unfinished without a resume state");
+    const cursorData = zipHeadCursor({ owner, repo, branch, headSha, historyMethod: "git" }, nextZipState);
+    const partial = partialFrom(cursorData, result.head, noteForRestart);
+    return { status: "partial", cursor: encodeCursor(cursorData), partial, chunkFindings: [], progress: partial.progress, note: noteForRestart };
+  } catch (err) {
+    if (err instanceof ZipError && (err.kind === "parse" || err.kind === "unsupported")) {
+      // A batch that can never parse must not loop: fall back to
+      // the one-shot tarball path for this chunk.
+      const outcome = await headChunkOrTimeoutPartial(owner, repo, input.onProgress, input.deadlineMs, false);
+      if ("partial" in outcome) return outcome.partial;
+      if ("useZip" in outcome) throw new Error("tarball fallback answered useZip with zip batches disabled");
+      return headComplete(outcome.head);
+    }
+    if (err instanceof ZipError) {
+      // Transport failure: the same batch, retried by the next
+      // chunk. The caller's head is returned unchanged - nothing
+      // was half-reported.
+      const note = `The current-files batch could not be fetched (${err.message}). Nothing was half-reported; the scan retries the same batch.`;
+      if (zipState === null) {
+        const cursorData: ScanCursorData = {
+          v: 1, owner, repo, branch, headSha, stage: "head", historyMethod: "git",
+          histScanned: 0, histResumeAfter: null, histPage: 1, histIdx: 0, histPageShas: [],
+          histDone: false, histStop: null, histNote: null,
+        };
+        const partial = partialFrom(cursorData, accumHead, note);
+        return { status: "partial", cursor: encodeCursor(cursorData), partial, chunkFindings: [], progress: partial.progress, note };
+      }
+      const cursorData = zipHeadCursor({ owner, repo, branch, headSha, historyMethod: "git" }, zipState);
+      const partial = partialFrom(cursorData, accumHead, note);
+      return { status: "partial", cursor: encodeCursor(cursorData), partial, chunkFindings: [], progress: partial.progress, note };
+    }
+    throw err;
+  }
+}
+
+/** Phase 24 (tarball resume): did the previous head chunk already
+ *  prove this tarball takes the streaming path? A streaming timeout
+ *  never learns the file list - its intermediate head carries
+ *  filesTotal 0 - while a whole-buffer timeout always knows it
+ *  (the list is materialised before the parse loop runs), and a
+ *  download timeout scanned nothing. So filesTotal 0 with files
+ *  scanned means streaming; anything else means the whole-buffer
+ *  attempt is still worth running on the retry. */
+export function headResumeWasStreaming(head: HeadPartial | null): boolean {
+  return head !== null && (head.filesTotal ?? 0) === 0 && head.filesScanned > 0;
+}
+
+/** Extract a tarball resume from the intermediate head the caller
+ *  carries back, validated against the cursor: the accumulator must
+ *  decode strictly (same validator as the zip path), its scanned
+ *  count must agree with both the head and the cursor, and the head
+ *  must belong to the cursor's HEAD. Anything else is discarded and
+ *  the scan restarts from scratch - the caller holds untrusted JSON,
+ *  so a mismatch fails closed instead of silently skipping files.
+ *  `discarded` is true only when a resume looked present but could
+ *  not be trusted, so the caller can say the step restarted. */
+function tarballResumeFromHead(
+  head: HeadPartial | null,
+  cursor: ScanCursorData,
+): { accum: HeadZipAccum | null; scanned: number; discarded: boolean; streaming: boolean } {
+  const noResume = { accum: null as HeadZipAccum | null, scanned: 0, discarded: false, streaming: false };
+  if (head === null) return noResume;
+  const accum = (head as HeadPartial & { headAccum?: unknown }).headAccum ?? null;
+  if (accum === null) {
+    // The cursor says files were already scanned, but the caller
+    // carries no accumulator to resume from: restart from scratch.
+    return (cursor.headScanned ?? 0) > 0
+      ? { accum: null, scanned: 0, discarded: true, streaming: false }
+      : noResume;
+  }
+  const state = headResumeAccumToState(cursor.owner, cursor.repo, cursor.branch, cursor.headSha, accum);
+  if (
+    state === null ||
+    state.scannedCount !== head.filesScanned ||
+    state.scannedCount !== (cursor.headScanned ?? 0) ||
+    head.headSha !== cursor.headSha ||
+    head.branch !== cursor.branch
+  ) {
+    return { accum: null, scanned: 0, discarded: true, streaming: false };
+  }
+  return { accum: accum as HeadZipAccum, scanned: state.scannedCount, discarded: false, streaming: headResumeWasStreaming(head) };
 }
 
 /** Run exactly one chunk. Throws ScanError (plain English, honest HTTP
@@ -298,29 +601,55 @@ export async function advanceScan(input: AdvanceInput): Promise<AdvanceResult> {
 
   // --- HEAD chunk (fresh scan, or a cursor that still says "head"). ---
   if (input.cursor === null) {
-    const outcome = await headChunkOrTimeoutPartial(owner, repo, input.onProgress, input.deadlineMs);
+    const outcome = await headChunkOrTimeoutPartial(owner, repo, input.onProgress, input.deadlineMs, true, undefined, input.fetchRegistry);
     if ("partial" in outcome) return outcome.partial;
-    const head = outcome.head;
-    const cursor = initialHistoryCursor(head);
-    const partial = partialFrom(cursor, head, null);
-    return { status: "partial", cursor: encodeCursor(cursor), partial, chunkFindings: [], progress: partial.progress, note: null };
+    if ("useZip" in outcome) {
+      return zipHeadChunk(owner, repo, input, outcome.useZip.branch, outcome.useZip.headSha, null, null);
+    }
+    return headComplete(outcome.head);
   }
 
   const cursor = decodeCursor(input.cursor, owner, repo);
   if (cursor.stage === "head") {
-    const outcome = await headChunkOrTimeoutPartial(owner, repo, input.onProgress, input.deadlineMs);
+    if (cursor.zipMode === true) {
+      return zipHeadChunk(
+        owner, repo, input, cursor.branch, cursor.headSha,
+        { nextOffset: cursor.zipNextOffset ?? 0, totalEntries: cursor.zipTotalEntries ?? 0, endOffset: cursor.zipEndOffset ?? 0 },
+        input.head ?? null,
+      );
+    }
+    // Phase 24 (tarball resume): the head-stage tarball branch
+    // finally receives the caller's intermediate head - until now
+    // only zipHeadChunk got it, so every tarball retry re-ran
+    // scanHead from scratch. The resume is validated against the
+    // cursor here; a bad one restarts from scratch with a note.
+    const resume = tarballResumeFromHead(input.head ?? null, cursor);
+    const outcome = await headChunkOrTimeoutPartial(
+      owner, repo, input.onProgress, input.deadlineMs, true,
+      resume.accum !== null
+        ? { accum: resume.accum, scanned: resume.scanned, discarded: resume.discarded, streaming: resume.streaming }
+        : { accum: null, scanned: 0, discarded: resume.discarded, streaming: false },
+      input.fetchRegistry,
+    );
     if ("partial" in outcome) return outcome.partial;
-    const head = outcome.head;
-    const next = initialHistoryCursor(head);
-    const partial = partialFrom(next, head, null);
-    return { status: "partial", cursor: encodeCursor(next), partial, chunkFindings: [], progress: partial.progress, note: null };
+    if ("useZip" in outcome) {
+      return zipHeadChunk(owner, repo, input, outcome.useZip.branch, outcome.useZip.headSha, null, null);
+    }
+    const completed = headComplete(outcome.head);
+    if (resume.discarded && completed.status === "partial") {
+      completed.partial.note = "The saved current-files progress could not be used, so the current-files step restarted from the beginning.";
+    }
+    return completed;
   }
 
   // --- ASSEMBLE chunk: merge HEAD + accumulated history, OSV, score. ---
   if (cursor.stage === "assemble") {
     let head = input.head ?? null;
     if (!isUsableHead(head, cursor)) {
-      head = await scanHead(owner, repo, { deadlineMs: input.deadlineMs });
+      head = await scanHead(owner, repo, {
+        deadlineMs: input.deadlineMs,
+        ...(input.fetchRegistry !== undefined ? { fetchRegistry: input.fetchRegistry } : {}),
+      });
     }
     if (head.owner !== cursor.owner || head.repo !== cursor.repo || head.branch !== cursor.branch || head.headSha !== cursor.headSha) {
       throw new ScanError(
@@ -386,10 +715,11 @@ export async function advanceScan(input: AdvanceInput): Promise<AdvanceResult> {
       // Phase 16: the walk budget is the smaller of the chunk's own
       // 30 s and the time left to the loop deadline - a history chunk
       // that starts with 8 s left stops its walk at 8 s instead of
-      // running a full 30 s past the deadline. (The clone + log-parse
-      // prefix sits outside the walk budget; the clone aborts at the
-      // deadline via deadlineMs, and the log parse is the documented
-      // residual - see the API_FAST_PATH_WAIT_MS comment.)
+      // running a full 30 s past the deadline. Phase 24: the log
+      // parse is inside that budget too (history.ts walks the log
+      // incrementally and stops at deadlineMs, ending the chunk so
+      // the next one resumes); only the clone sits outside it, and
+      // the clone aborts at the deadline via deadlineMs.
       budgetMs:
         input.deadlineMs != null
           ? Math.min(GIT_HISTORY_CHUNK_BUDGET_MS, Math.max(0, input.deadlineMs - Date.now()))

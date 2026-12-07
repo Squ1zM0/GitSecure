@@ -103,7 +103,13 @@ async function main() {
   };
   const encoded = encodeCursor(cursorData);
   const decoded = decodeCursor(encoded, "testowner", "testrepo");
-  check("cursor round-trips exactly", JSON.stringify(decoded) === JSON.stringify(cursorData));
+  // Phase 24: decodeCursor defaults the zip fields on a cursor
+  // minted before them (zipMode false, offsets zero), so an old
+  // cursor round-trips exactly INCLUDING those defaults. The
+  // tarball resume count defaults the same way (headScanned 0).
+  check("cursor round-trips exactly", JSON.stringify(decoded) === JSON.stringify({ ...cursorData, zipMode: false, zipNextOffset: 0, zipTotalEntries: 0, zipEndOffset: 0, headScanned: 0 }));
+  const zipData: ScanCursorData = { ...cursorData, stage: "head", zipMode: true, zipNextOffset: 1234, zipTotalEntries: 97, zipEndOffset: 5678 };
+  check("zip cursor round-trips exactly", JSON.stringify(decodeCursor(encodeCursor(zipData), "testowner", "testrepo")) === JSON.stringify({ ...zipData, headScanned: 0 }));
   check("cursor is base64url (no +/= padding in the middle)", /^[A-Za-z0-9_-]+$/.test(encoded));
   check("initial history cursor starts at stage history, page 1", (() => {
     const c = initialHistoryCursor({ owner: "o", repo: "r", branch: "main", headSha, historyMethod: "git" });

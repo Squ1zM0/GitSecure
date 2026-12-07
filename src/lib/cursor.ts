@@ -66,6 +66,37 @@ export interface ScanCursorData {
   histStop: "rate-limit" | "truncated" | null;
   /** Short human note for an early history stop (rate limit, guard). */
   histNote: string | null;
+  /** Phase 24 (Option B): zip-batch HEAD resume state. All three
+   *  are OPTIONAL and default when absent, so cursors minted before
+   *  this phase decode exactly as before (zipMode false, offsets
+   *  zero). They ride only on head-stage cursors: zipMode true
+   *  with any other stage is rejected. They carry resume positions
+   *  only - never findings or file contents (those ride with the
+   *  caller, inside the intermediate head).
+   *  - zipMode: the HEAD stage is running zip batches, not the
+   *    one-shot tarball scan.
+   *  - zipNextOffset: byte offset of the next zipball entry to
+   *    fetch (a local-header offset from the central directory).
+   *  - zipTotalEntries: scannable file entries in the archive
+   *    (filesTotal for the HEAD stage).
+   *  - zipEndOffset: byte offset where entry data ends (central
+   *    directory start); the HEAD stage is done when the next
+   *    offset reaches it. */
+  zipMode?: boolean;
+  zipNextOffset?: number;
+  zipTotalEntries?: number;
+  zipEndOffset?: number;
+  /** Phase 24 (tarball resume): files already scanned in the HEAD
+   *  stage, for the tarball path (the zip path carries its own
+   *  offsets above). The retry re-downloads the tarball (codeload
+   *  ignores Range requests) but skips this many entries and resumes
+   *  scanning after them, accumulating into the intermediate head
+   *  the caller carries back. It is a resume position only - never
+   *  findings or file contents (those ride inside the intermediate
+   *  head). OPTIONAL, defaults to 0; present fields are strictly
+   *  validated like the zip fields, and a nonzero value is a
+   *  head-stage value only. */
+  headScanned?: number;
 }
 
 const NAME_RE = /^[A-Za-z0-9_.-]+$/;
@@ -114,7 +145,32 @@ export function decodeCursor(raw: string, owner: string, repo: string): ScanCurs
   if (typeof d.histDone !== "boolean") throw badCursor();
   if (d.histStop !== null && d.histStop !== "rate-limit" && d.histStop !== "truncated") throw badCursor();
   if (d.histNote !== null && (!isStr(d.histNote) || d.histNote.length > 500)) throw badCursor();
-  return d as unknown as ScanCursorData;
+  // Phase 24 zip fields: absent on every cursor minted before this
+  // phase, so they default (zipMode false, offsets zero) instead of
+  // rejecting an old cursor. Present fields are strictly validated:
+  // booleans are booleans, offsets and counts are non-negative
+  // integers inside sane bounds, and the end offset cannot sit
+  // before the next offset. zipMode is a head-stage flag only.
+  const zipMode = d.zipMode === undefined ? false : d.zipMode;
+  const zipNextOffset = d.zipNextOffset === undefined ? 0 : d.zipNextOffset;
+  const zipTotalEntries = d.zipTotalEntries === undefined ? 0 : d.zipTotalEntries;
+  const zipEndOffset = d.zipEndOffset === undefined ? 0 : d.zipEndOffset;
+  if (typeof zipMode !== "boolean") throw badCursor();
+  if (!isNum(zipNextOffset) || !Number.isInteger(zipNextOffset) || zipNextOffset < 0 || zipNextOffset > 10_000_000_000_000) throw badCursor();
+  if (!isNum(zipTotalEntries) || !Number.isInteger(zipTotalEntries) || zipTotalEntries < 0 || zipTotalEntries > 10_000_000) throw badCursor();
+  if (!isNum(zipEndOffset) || !Number.isInteger(zipEndOffset) || zipEndOffset < 0 || zipEndOffset > 10_000_000_000_000) throw badCursor();
+  if (zipEndOffset < zipNextOffset) throw badCursor();
+  if (zipMode && d.stage !== "head") throw badCursor();
+  if (zipMode && (d.zipNextOffset === undefined || d.zipTotalEntries === undefined || d.zipEndOffset === undefined)) throw badCursor();
+  // Phase 24 tarball field: absent on every cursor minted before
+  // this phase, so it defaults to 0 instead of rejecting an old
+  // cursor. A present value is a non-negative integer inside a sane
+  // bound, and a nonzero value is a head-stage value only (a
+  // history or assemble cursor never resumes the HEAD scan).
+  const headScanned = d.headScanned === undefined ? 0 : d.headScanned;
+  if (!isNum(headScanned) || !Number.isInteger(headScanned) || headScanned < 0 || headScanned > 10_000_000) throw badCursor();
+  if (headScanned > 0 && d.stage !== "head") throw badCursor();
+  return { ...d as unknown as ScanCursorData, zipMode, zipNextOffset, zipTotalEntries, zipEndOffset, headScanned };
 }
 
 /** A fresh cursor for a scan that has just finished its HEAD chunk. */
