@@ -31,7 +31,9 @@
 // above - so the file count climbs live. History and assemble chunks
 // stay plain JSON.
 import { NextResponse } from "next/server";
-import { advanceScan, HEAD_ATTEMPT_DEADLINE_MS } from "@/lib/chunks";
+import { advanceScan, HEAD_ATTEMPT_DEADLINE_MS, saveFinishedReportToCache } from "@/lib/chunks";
+import { checkChunk, chunkRateLimitMessage, clientIp } from "@/lib/scan-rate-limit";
+import { ScanError } from "@/lib/scan";
 import { isHeadStageCursor, scanErrorResponse, streamChunk } from "../stream";
 
 export const maxDuration = 60;
@@ -85,6 +87,17 @@ export async function POST(req: Request) {
     );
   }
   try {
+    // CPU fix: every chunk is scan work, so each one charges the
+    // caller's hourly chunk budget - a burst of chunk retries
+    // cannot burn the shared budget unchecked. A finished report
+    // from the assemble chunk is cached (best-effort) so the next
+    // identical request costs ~0 CPU.
+    const chunkDecision = checkChunk(clientIp(req));
+    if (!chunkDecision.allowed) {
+      throw new ScanError(429, "rate-limit", chunkRateLimitMessage(chunkDecision.retryAfterSeconds), {
+        resetAtMs: Date.now() + chunkDecision.retryAfterSeconds * 1000,
+      });
+    }
     // Phase 24 (Option A): a HEAD-stage chunk (fresh scanHead run or
     // head-stage retry) answers as a newline-delimited JSON stream
     // (see ../stream.ts) so the file count climbs live; history and
@@ -116,6 +129,9 @@ export async function POST(req: Request) {
       head: head ?? null,
       historyFindings: Array.isArray(historyFindings) ? historyFindings : [],
     });
+    if (result.status === "done") {
+      await saveFinishedReportToCache(owner, repo, result.report);
+    }
     return NextResponse.json(result);
   } catch (err) {
     return scanErrorResponse(err);

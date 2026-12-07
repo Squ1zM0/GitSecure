@@ -3,7 +3,8 @@
 // public repos, so the detail is information already public in the
 // repo. There is no public-only report shape and no login flow.
 // Hard rule (unchanged): a secret is never shown in full - redacted
-// fragment only, never stored after the scan finishes, never live-validated.
+// fragment only, never stored in full, never live-validated. A finished
+// report is cached for up to 7 days, holding only those redacted fragments.
 
 export type Severity = "critical" | "high" | "medium" | "low" | "info";
 
@@ -278,4 +279,10 @@ export interface FullReport {
    *  counts HEAD secrets + posture only and will change when the rest
    *  lands. Absent (or false) on a finished report. */
   provisional?: boolean;
+  /** CPU fix: true when this report was served from the
+   *  finished-report cache (same owner/repo/HEAD sha, stored at
+   *  most 7 days ago) instead of a fresh scan. Absent (or false)
+   *  on a freshly scanned report. The stored copy never carries
+   *  this flag - the driver sets it on the copy it serves. */
+  cached?: boolean;
 }

@@ -110,7 +110,7 @@ th { color: var(--muted); font-weight: 600; }
 <li><b>Public repos only.</b> GitSecure scans public GitHub repos. A private repo is never scanned: the scan answers "Repository not found (or it is private)" in plain English.</li>
 <li><b>No sign-up, no login.</b> There is no account flow anywhere on the site. The full report is available to anyone, including MCP clients.</li>
 <li><b>Secrets are never shown in full.</b> A finding carries a redacted fragment only, never the whole secret value.</li>
-<li><b>Secrets are never stored after the scan finishes.</b> Finished reports are never stored. A scan in progress keeps its partial findings in a short-lived server store (redacted fragments only), deleted when the scan finishes or after 7 days. A restart never loses a scan.</li>
+<li><b>Secrets are never stored in full.</b> A finished report is cached for up to 7 days for the exact repo version it was scanned from, holding only the redacted fragments the report already shows. A scan in progress keeps its partial findings in a short-lived server store (redacted fragments only), deleted when the scan finishes or after 7 days. A restart never loses a scan.</li>
 <li><b>Secrets are never live-validated.</b> GitSecure never tries a key against a live service to see if it works.</li>
 <li><b>Not a replacement for GitHub Advanced Security.</b> GitSecure is a public mirror and a triage aid, not a replacement for GitHub's own security tooling.</li>
 </ul>
@@ -175,7 +175,7 @@ th { color: var(--muted); font-weight: 600; }
 <h3>scan_repo</h3>
 <p>Run a live security scan of a public GitHub repo and return its full report. Parameters: <code class="inline">owner</code> (string, the GitHub owner, for example Squ1zM0) and <code class="inline">repo</code> (string, the repo name, for example TechDirect). Returns the full report: score, grade, counts, summary, and the full detail. A small repo takes about 15 seconds. A large repo keeps running in chunks: the tool answers with its live progress and a cursor instead of a report, and calling resume_scan with that cursor continues it. If the repo does not exist or is private, or GitHub's request limit is hit, the tool returns a plain-English error instead of a result.</p>
 <h3>get_report</h3>
-<p>Read (or refresh) the full security report for a public GitHub repo. Same parameters as scan_repo: <code class="inline">owner</code> and <code class="inline">repo</code>. It runs a fresh live scan, because finished reports are never stored, so the result is always current. If a scan is already running, resume it with resume_scan and the cursor instead of starting over. Returns the same full report as scan_repo.</p>
+<p>Read (or refresh) the full security report for a public GitHub repo. Same parameters as scan_repo: <code class="inline">owner</code> and <code class="inline">repo</code>. It returns the cached report when the repo has not changed since the last scan, and runs a fresh live scan when it has. If a scan is already running, resume it with resume_scan and the cursor instead of starting over. Returns the same full report as scan_repo.</p>
 <h3>resume_scan</h3>
 <p>Continue a scan that is still running, from the cursor scan_repo or get_report returned. Parameters: <code class="inline">cursor</code> (string, required) and <code class="inline">historyFindings</code> (optional array). Use this instead of starting a new scan when a scan came back as still running. The cursor carries the whole resume position, so the scan continues from the last finished chunk instead of starting over, even if the server restarted since. If the previous call's still-running message listed accumulated history findings, pass them back verbatim as historyFindings so findings from earlier chunks survive the resume; without them, a scan resumed from a cursor alone can lose earlier history findings when no server store is available. Returns the full report when the scan finishes, or another still-running message with a fresh cursor when it needs more chunks. A bad or old cursor returns a plain-English error, never a crash.</p>
 <h3>list_checks</h3>
@@ -227,7 +227,7 @@ ${snippets}
 </section>
 </main>
 <footer class="footer">
-<p>GitSecure scans public repos only. Secrets are never shown in full, never stored after the scan finishes, and never live-validated. It is not a replacement for GitHub Advanced Security.</p>
+<p>GitSecure scans public repos only. Secrets are never shown in full, never stored in full, and never live-validated. It is not a replacement for GitHub Advanced Security.</p>
 <p>Everyone gets the full report - score, counts, file names, line numbers, and redacted secret fragments - because the repo is public. No sign-up, no login.</p>
 </footer>
 </body>

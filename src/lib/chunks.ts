@@ -29,7 +29,19 @@
 
 import { decodeCursor, encodeCursor, initialHistoryCursor, type ScanCursorData } from "./cursor";
 import { emptyProgress, type ScanProgress } from "./progress";
-import { scanHistoryApiChunk, scanHistoryViaGit, rateLimitNote } from "./history";
+import { resolveRemoteHead, scanHistoryApiChunk, scanHistoryViaGit, rateLimitNote } from "./history";
+import {
+  getReportCacheStore,
+  reportCacheKey,
+  REPORT_CACHE_TTL_SECONDS,
+  type ReportCacheStore,
+} from "./report-cache";
+import {
+  checkChunk,
+  checkNewScan,
+  chunkRateLimitMessage,
+  newScanRateLimitMessage,
+} from "./scan-rate-limit";
 import {
   getScanStateStore,
   scanStateKey,
@@ -176,6 +188,73 @@ export interface AdvanceInput {
    *  callers never pass this. */
   fetchRegistry?: RegistryFetcher;
   onProgress?: (p: ScanProgress) => void;
+}
+
+/** CPU fix - test-only override for the chunk driver, same pattern
+ *  as history.ts setRemoteHeadResolverForTests. When set,
+ *  runScanLoop drives chunks through this function instead of
+ *  advanceScan, so tests can prove the cache / dedup / rate-limit
+ *  logic without a live GitHub scan. Production never sets it.
+ *  The chunk route calls advanceScan directly and is unaffected. */
+let advanceScanOverride: ((input: AdvanceInput) => Promise<AdvanceResult>) | null = null;
+export function setAdvanceScanForTests(fn: ((input: AdvanceInput) => Promise<AdvanceResult>) | null): void {
+  advanceScanOverride = fn;
+}
+
+/** CPU fix - finished-report cache lookup for a fresh scan.
+ *  Resolves the live HEAD cheaply (one git info/refs round trip,
+ *  no GitHub REST quota - resolveRemoteHead), then loads the
+ *  report stored for exactly that HEAD. Returns the report marked
+ *  `cached: true`, or null on any miss: no store, no stored
+ *  report, HEAD moved, corrupt/mismatched value, or a store
+ *  failure. A null never fails the scan - the caller runs a full
+ *  scan instead. `cache` is a test-only store override; production
+ *  uses getReportCacheStore(). */
+export async function lookupCachedReportForScan(
+  owner: string,
+  repo: string,
+  opts: { cache?: ReportCacheStore } = {},
+): Promise<FullReport | null> {
+  let headSha: string;
+  try {
+    const tip = await resolveRemoteHead(owner, repo);
+    if (!tip.ok) return null;
+    headSha = tip.headSha;
+  } catch {
+    return null;
+  }
+  const store = opts.cache ?? getReportCacheStore();
+  try {
+    const cached = await store.load(reportCacheKey(owner, repo, headSha));
+    if (!cached) return null;
+    return { ...cached, cached: true };
+  } catch {
+    return null;
+  }
+}
+
+/** CPU fix - save a finished report to the cache, best-effort.
+ *  Never throws: a store failure is swallowed, so a scan whose
+ *  cache write fails still returns its report exactly as today.
+ *  The `cached` marker is stripped before storing - the stored
+ *  document is the plain finished report, and the driver marks
+ *  the copy it serves. */
+export async function saveFinishedReportToCache(
+  owner: string,
+  repo: string,
+  report: FullReport,
+  cache?: ReportCacheStore,
+): Promise<void> {
+  if (!/^[0-9a-f]{40}$/.test(report.commit)) return;
+  const { cached: _ignored, ...plain } = report;
+  void _ignored;
+  const store = cache ?? getReportCacheStore();
+  try {
+    await store.save(reportCacheKey(owner, repo, report.commit), plain as FullReport, REPORT_CACHE_TTL_SECONDS);
+  } catch {
+    // Cache write failed: the report is still returned. The next
+    // scan of this HEAD simply runs full again.
+  }
 }
 
 function headMovedError(): ScanError {
@@ -936,8 +1015,11 @@ export interface LoopResult {
  *  The public "never stored" promise (mcp.ts, README, page.tsx,
  *  layout.tsx) was updated when the store was provisioned on 2026-11-27
  *  (see test-results/phase17/copy-after-provisioning.md): in-progress
- *  findings now live in the short-lived store; finished reports are
- *  still never stored. */
+ *  findings now live in the short-lived store; finished reports were
+ *  never stored then. CPU fix: a finished report IS now cached, keyed
+ *  by owner/repo/HEAD sha for 7 days (report-cache.ts) - redacted
+ *  fragments only, never a full secret - and a moved HEAD always
+ *  re-scans. */
 export function historyFindingsMissingLine(commits: number): string {
   return `History findings from earlier parts of this scan could not be recovered, so this report may be missing secrets from the first ${commits} commit${commits === 1 ? "" : "s"} checked - the history count above is how far the scan walked, not how many findings survived.`;
 }
@@ -968,7 +1050,76 @@ export function historyFindingsMissingLine(commits: number): string {
  *  floor is 19 s - TechDirect reaches assemble with ~22 s left, so
  *  it still answers 200 in one call. The first chunk always runs:
  *  a fresh scan must produce a cursor. */
+/** CPU fix - in-flight dedup table: one entry per fresh scan
+ *  currently running in this process, keyed by owner/repo. Two
+ *  identical fresh scans that arrive while the first is still
+ *  running share its promise instead of paying for a second full
+ *  scan. The entry is deleted the moment the run settles, and the
+ *  finished-report cache is the cross-instance layer (a later
+ *  scan on any instance hits the cache instead). Only plain
+ *  production-shaped calls dedup: any test-only override
+ *  (apiBase / cloneUrlOverride / store / cache) disables it, so
+ *  tests stay deterministic. */
+const inFlightScans = new Map<string, Promise<LoopResult>>();
+
+/** CPU fix - fresh-scan entry: cache lookup, rate limit, dedup.
+ *  Order matters, and it is the whole point of the fix:
+ *    1. Dedup - an identical scan already running in this process
+ *       is joined, not re-run.
+ *    2. Cache - a finished report for the exact live HEAD is
+ *       returned immediately (~0 CPU). No rate-limit charge.
+ *    3. Rate limit - only a scan that will actually run charges
+ *       the caller's hourly budget.
+ *  Resumes (a cursor is present) skip the cache and the new-scan
+ *  bucket - they continue a scan already paid for - but still
+ *  charge the chunk bucket when the caller passes a client IP. */
 export async function runScanLoop(
+  owner: string,
+  repo: string,
+  opts: {
+    cursor?: string | null;
+    head?: HeadPartial | null;
+    historyFindings?: SecretFinding[];
+    budgetMs?: number;
+    chunkCommits?: number;
+    apiBase?: string;
+    cloneUrlOverride?: string;
+    onProgress?: (p: ScanProgress) => void;
+    store?: ScanStateStore;
+    /** CPU fix: finished-report cache store override (test-only).
+     *  Defaults to getReportCacheStore() - NoopReportCacheStore
+     *  when no store env vars are set. */
+    cache?: ReportCacheStore;
+    /** CPU fix: client IP for rate limiting. Absent when the
+     *  caller cannot know it (tests, scripts) - no limit is
+     *  applied then. Routes and MCP pass it. */
+    clientIp?: string;
+  } = {},
+): Promise<LoopResult> {
+  const isFresh =
+    !opts.cursor && !opts.head && (!opts.historyFindings || opts.historyFindings.length === 0);
+  const canDedup =
+    isFresh &&
+    opts.apiBase === undefined &&
+    opts.cloneUrlOverride === undefined &&
+    opts.store === undefined &&
+    opts.cache === undefined;
+  if (canDedup) {
+    const key = `${owner}/${repo}`;
+    const existing = inFlightScans.get(key);
+    if (existing) return existing;
+    const run = runScanLoopInner(owner, repo, opts);
+    inFlightScans.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (inFlightScans.get(key) === run) inFlightScans.delete(key);
+    }
+  }
+  return runScanLoopInner(owner, repo, opts);
+}
+
+async function runScanLoopInner(
   owner: string,
   repo: string,
   opts: {
@@ -986,6 +1137,8 @@ export async function runScanLoop(
      *  apiBase / cloneUrlOverride. advanceScan is NOT wired: the
      *  POST-chunk caller already carries its own accumulation. */
     store?: ScanStateStore;
+    cache?: ReportCacheStore;
+    clientIp?: string;
   } = {},
 ): Promise<LoopResult> {
   validateOwnerRepo(owner, repo);
@@ -996,6 +1149,35 @@ export async function runScanLoop(
   // the invocation past ~55 s, so with a cursor already in hand the
   // loop answers 202 here instead of starting it.
   const startFloorMs = Math.max(0, budgetMs - 21_000);
+  // --- CPU fix: cache, then rate limit, before any scan work. ---
+  // A fresh scan first asks the finished-report cache (one cheap
+  // tip round trip + one store read). A hit returns immediately -
+  // no scan, no rate-limit charge. A miss charges the new-scan
+  // budget only when the caller passed a client IP. A resume
+  // (cursor present) skips both and charges the chunk budget
+  // instead, when an IP is known. A store failure at any point
+  // reads as a miss, never as a scan failure.
+  const isFreshScan =
+    !opts.cursor && !opts.head && (!opts.historyFindings || opts.historyFindings.length === 0);
+  if (isFreshScan) {
+    const cached = await lookupCachedReportForScan(owner, repo, { cache: opts.cache });
+    if (cached) return { status: "done", report: cached };
+    if (opts.clientIp) {
+      const decision = checkNewScan(opts.clientIp, `${owner}/${repo}`);
+      if (!decision.allowed) {
+        throw new ScanError(429, "rate-limit", newScanRateLimitMessage(decision.retryAfterSeconds), {
+          resetAtMs: Date.now() + decision.retryAfterSeconds * 1000,
+        });
+      }
+    }
+  } else if (opts.cursor && opts.clientIp) {
+    const decision = checkChunk(opts.clientIp);
+    if (!decision.allowed) {
+      throw new ScanError(429, "rate-limit", chunkRateLimitMessage(decision.retryAfterSeconds), {
+        resetAtMs: Date.now() + decision.retryAfterSeconds * 1000,
+      });
+    }
+  }
   let cursor: string | null = opts.cursor ?? null;
   let head: HeadPartial | null = opts.head ?? null;
   let historyFindings: SecretFinding[] = [...(opts.historyFindings ?? [])];
@@ -1090,7 +1272,8 @@ export async function runScanLoop(
         note: lastPartial.note,
       };
     }
-    const result = await advanceScan({
+    const advance = advanceScanOverride ?? advanceScan;
+    const result = await advance({
       owner, repo, cursor, head, historyFindings,
       chunkCommits: opts.chunkCommits,
       apiBase: opts.apiBase,
@@ -1114,6 +1297,10 @@ export async function runScanLoop(
       if (findingsMayBeMissing) {
         result.report.limits.push(historyFindingsMissingLine(missingCommits));
       }
+      // CPU fix: a finished scan is worth caching, so the next
+      // identical request costs ~0 CPU. Best-effort - a failed
+      // save never changes the report being returned.
+      await saveFinishedReportToCache(owner, repo, result.report, opts.cache);
       return { status: "done", report: result.report };
     }
     lastPartial = result;

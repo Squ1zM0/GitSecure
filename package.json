@@ -72,7 +72,8 @@
     "test:phase23-phantom": "tsx scripts/test-phase23-phantom.ts",
     "test:phase24-progress": "tsx scripts/test-phase24-progress.ts",
     "test:phase24-zip": "tsx scripts/test-phase24-zip.ts",
-    "test:phase24-resume": "tsx scripts/test-phase24-resume.ts"
+    "test:phase24-resume": "tsx scripts/test-phase24-resume.ts",
+    "test:cpu-fix": "tsx scripts/test-cpu-fix.ts"
   },
   "version": "0.1.0"
 }

@@ -412,7 +412,7 @@ async function main() {
   check("guide page carries the MCP config snippets", guideHtml.includes("https://git-secure.com/mcp") && guideHtml.includes("mcpServers"), "no mcpServers snippet found");
   check("guide page links the example reports", ["/Squ1zM0/GitSecure", "/Squ1zM0/TechDirect", "/torvalds/linux", "/DefinitelyTyped/DefinitelyTyped", "/actions/checkout"].every((u) => guideHtml.includes(u)));
   check("guide page lists every scan route", ["/api/scan/start", "/api/scan/chunk", "/api/scan/{owner}/{repo}"].every((r) => guideHtml.includes(r)));
-  check("guide page states the no-storage promise", /never shown in full/i.test(guideHtml) && /never stored/i.test(guideHtml));
+  check("guide page states the no-storage promise", /never shown in full/i.test(guideHtml) && /never stored in full/i.test(guideHtml) && /cached for up to 7 days/i.test(guideHtml));
   check("guide page has no em dashes", !guideHtml.includes("\u2014"));
 
   await client.close();

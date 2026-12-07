@@ -124,9 +124,7 @@ each one. No sign-up, no login. That works because GitSecure only scans
 repo.
 
 Secrets are **never shown in full** (fragment only: first 4 chars ...
-last 2), **never stored after the scan finishes** (in-progress findings
-are kept only as redacted fragments, deleted at finish or after 7
-days), and **never live-validated** (the scanner never calls the
+last 2), **never stored in full** (a finished report is cached for up to 7 days for the exact repo version it was scanned from, holding only the redacted fragments the report already shows; in-progress findings are kept only as redacted fragments, deleted at finish or after 7 days), and **never live-validated** (the scanner never calls the
 service a credential belongs to).
 
 ## Run it
@@ -261,8 +259,7 @@ Tools (all return the full report):
   versions, vulnerability IDs). Use when someone asks whether a repo is
   safe.
 - `get_report` (owner, repo) - read or refresh the full report for a
-  repo. It runs a fresh live scan - finished reports are never stored,
-  so the result is always current. If a scan is already running, resume
+  repo. It returns the cached report when the repo has not changed since its last scan, and runs a fresh live scan when it has, so the result is always current for the repo's current version. If a scan is already running, resume
   it with `resume_scan` and the cursor instead of starting over.
 - `resume_scan` (cursor) - continue a scan that is still running, from
   the cursor `scan_repo` or `get_report` returned. The cursor carries

@@ -18,7 +18,9 @@
 // thrown before streaming starts answer as today's JSON error with
 // the same status and kind.
 import { NextResponse } from "next/server";
-import { advanceScan, HEAD_ATTEMPT_DEADLINE_MS } from "@/lib/chunks";
+import { advanceScan, HEAD_ATTEMPT_DEADLINE_MS, lookupCachedReportForScan } from "@/lib/chunks";
+import { checkNewScan, clientIp, newScanRateLimitMessage } from "@/lib/scan-rate-limit";
+import { ScanError } from "@/lib/scan";
 import { scanErrorResponse, streamChunk } from "../stream";
 
 export const maxDuration = 60;
@@ -41,6 +43,25 @@ export async function POST(req: Request) {
     );
   }
   try {
+    // CPU fix: the page driver starts every fresh scan here, so
+    // this route checks the finished-report cache first - a repeat
+    // scan of an unchanged HEAD answers as a finished `done` result
+    // line (the driver already handles `status: "done"` from the
+    // start route: it saves the report and shows it immediately),
+    // with no scan and no rate-limit charge. Only a cache miss
+    // charges the new-scan budget, and only then does the HEAD
+    // chunk run.
+    const cached = await lookupCachedReportForScan(owner, repo);
+    if (cached) {
+      return await streamChunk(async () => ({ status: "done", report: cached }));
+    }
+    const ip = clientIp(req);
+    const decision = checkNewScan(ip, `${owner}/${repo}`);
+    if (!decision.allowed) {
+      throw new ScanError(429, "rate-limit", newScanRateLimitMessage(decision.retryAfterSeconds), {
+        resetAtMs: Date.now() + decision.retryAfterSeconds * 1000,
+      });
+    }
     // Phase 24: a real deadline from the request start, so this head
     // attempt ends with a partial + cursor well under Vercel's 60 s
     // ceiling instead of running until the function is killed

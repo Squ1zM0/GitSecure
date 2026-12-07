@@ -24,6 +24,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { z } from "zod";
 import { API_FAST_PATH_WAIT_MS, runScanLoop, type LoopResult } from "./chunks";
 import { filterHistoryFindings } from "./scan-state";
+import { clientIp } from "./scan-rate-limit";
 import { ScanError, validateOwnerRepo } from "./scan";
 import type { HeadPartial, SecretFinding } from "./types";
 
@@ -84,10 +85,16 @@ export function stillRunningText(owner: string, repo: string, result: LoopResult
  *  running" message with the live progress AND the cursor - the scan
  *  holds no server-side state, so calling resume_scan with that cursor
  *  continues it from the last finished chunk, on any instance. */
-async function fullScan(owner: string, repo: string) {
+async function fullScan(owner: string, repo: string, ip?: string) {
   try {
     validateOwnerRepo(owner, repo);
-    const result = await runScanLoop(owner, repo, { budgetMs: API_FAST_PATH_WAIT_MS });
+    // CPU fix: the loop checks the finished-report cache first
+    // (an unchanged HEAD costs ~0 CPU and no rate-limit charge),
+    // then charges a new scan to this IP's hourly budget.
+    const result = await runScanLoop(owner, repo, {
+      budgetMs: API_FAST_PATH_WAIT_MS,
+      ...(ip !== undefined ? { clientIp: ip } : {}),
+    });
     if (result.status === "done" && result.report) {
       return {
         content: [{ type: "text" as const, text: JSON.stringify(result.report, null, 2) }],
@@ -127,7 +134,7 @@ async function fullScan(owner: string, repo: string) {
  *  fallback end-to-end offline. */
 export async function resumeScan(
   cursor: string,
-  opts: { historyFindings?: unknown; apiBase?: string; head?: HeadPartial | null } = {},
+  opts: { historyFindings?: unknown; apiBase?: string; head?: HeadPartial | null; clientIp?: string } = {},
 ) {
   try {
     let owner = "";
@@ -149,6 +156,7 @@ export async function resumeScan(
       historyFindings,
       head: opts.head ?? null,
       apiBase: opts.apiBase,
+      ...(opts.clientIp !== undefined ? { clientIp: opts.clientIp } : {}),
     });
     if (result.status === "done" && result.report) {
       return {
@@ -186,11 +194,11 @@ What you get back from a scan is the FULL report: a score from 0 to 100, a lette
 Scan notes:
 - History is scanned newest-first via the git protocol, or via the GitHub API when the repo is too large to clone. The report says which path was used and exactly how many commits were checked.
 - Every file in the repo tree is scanned, manifests and configs first (binary, dist, node_modules and .next skipped - generated/vendored paths, not source files). Every secret finding and every advisory found is listed - there is no cap on the number of results in a report.
-- Full advisory detail (a plain summary, a severity score, and the version that fixes it) is fetched for every advisory found, and the flaw check covers every pinned dependency. A scan runs as stateless chunks: small repos answer in one call, about 15 seconds; a large repo keeps running and the tool says so with its live progress and a cursor - call resume_scan with that cursor to continue it from the last finished chunk. A scan in progress keeps its partial findings in a short-lived server store (redacted fragments only), deleted when the scan finishes or after 7 days; a restart never loses a scan. Finished reports are never stored.
+- Full advisory detail (a plain summary, a severity score, and the version that fixes it) is fetched for every advisory found, and the flaw check covers every pinned dependency. A scan runs as stateless chunks: small repos answer in one call, about 15 seconds; a large repo keeps running and the tool says so with its live progress and a cursor - call resume_scan with that cursor to continue it from the last finished chunk. A scan in progress keeps its partial findings in a short-lived server store (redacted fragments only), deleted when the scan finishes or after 7 days; a restart never loses a scan. A finished report is cached for up to 7 days for the exact repo version (HEAD) it was scanned from, so re-scanning an unchanged repo is instant; when the repo moves, the next scan runs fresh. The cache holds only what the report already shows - redacted fragments, never a secret in full.
 - Unauthenticated GitHub API is 60 requests/hour; a scan uses roughly 7 API calls plus raw file fetches. If GitHub's request limit is hit, scans fail with a plain-English rate-limit error - try again in a few minutes.
 - GitSecure is not a replacement for GitHub Advanced Security.`;
 
-export function createMcpServer(): McpServer {
+export function createMcpServer(clientIpForRateLimit?: string): McpServer {
   const server = new McpServer(
     { name: "gitsecure", version: "0.1.0" },
     { capabilities: { tools: {} } },
@@ -214,7 +222,7 @@ export function createMcpServer(): McpServer {
       inputSchema: repoInput,
       annotations: { readOnlyHint: true },
     },
-    async ({ owner, repo }) => fullScan(owner, repo),
+    async ({ owner, repo }) => fullScan(owner, repo, clientIpForRateLimit),
   );
 
   server.registerTool(
@@ -224,14 +232,14 @@ export function createMcpServer(): McpServer {
       description:
         "Read (or refresh) the full security report for a public GitHub repo. " +
         "Use this when someone asks for the current score or report for a repo that may already have been scanned, or to check the latest result. " +
-        "It runs a fresh live scan - finished reports are never stored, so the result is always current. If a scan is already running, resume it with resume_scan and the cursor instead of starting over. " +
+        "It returns the cached report when the repo has not changed since its last scan, and runs a fresh live scan when it has - so the result is always current for the repo's current version. If a scan is already running, resume it with resume_scan and the cursor instead of starting over. " +
         "Returns the same full report as scan_repo: score, grade, counts, summary, limits, and the full detail " +
         "(file names, line numbers, redacted secret fragments, framework versions, vulnerability IDs). " +
         "Secrets are never shown in full.",
       inputSchema: repoInput,
       annotations: { readOnlyHint: true },
     },
-    async ({ owner, repo }) => fullScan(owner, repo),
+    async ({ owner, repo }) => fullScan(owner, repo, clientIpForRateLimit),
   );
 
   server.registerTool(
@@ -256,7 +264,7 @@ export function createMcpServer(): McpServer {
       },
       annotations: { readOnlyHint: true },
     },
-    async ({ cursor, historyFindings }) => resumeScan(cursor, { historyFindings }),
+    async ({ cursor, historyFindings }) => resumeScan(cursor, { historyFindings, clientIp: clientIpForRateLimit }),
   );
 
   server.registerTool(
@@ -287,7 +295,11 @@ export function createMcpServer(): McpServer {
  *  standalone SSE stream the transport holds open - MCP clients use POST,
  *  so this is not probed in the test (it would hang). */
 export async function handleMcpRequest(req: Request): Promise<Response> {
-  const server = createMcpServer();
+  // CPU fix: the caller's IP rides into the scan tools so MCP scans
+  // get the same cache-first + rate-limit treatment as the REST API.
+  // The transport-level bucket lives in the route handlers (they see
+  // the method); this is the per-scan budget inside the tools.
+  const server = createMcpServer(clientIp(req));
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,

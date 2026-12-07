@@ -18,11 +18,34 @@
 // 200 instead of 406.
 import { handleMcpRequest } from "@/lib/mcp";
 import { renderMcpGuideHtml } from "./guide";
+import { checkMcp, clientIp, mcpRateLimitMessage } from "@/lib/scan-rate-limit";
 
 export const maxDuration = 60;
 
+/** CPU fix: MCP transport calls are scan work, so POST/DELETE
+ *  charge the caller's hourly MCP budget. The HTML guide (a
+ *  static page) and list_checks (no scan) are not counted here -
+ *  list_checks runs inside the transport, so it shares the
+ *  generous 60/hour bucket with scans rather than getting its
+ *  own. A 429 is a plain JSON error, never a crash. */
+function mcpRateLimited(req: Request): Response | null {
+  const decision = checkMcp(clientIp(req));
+  if (decision.allowed) return null;
+  return new Response(
+    JSON.stringify({
+      error: mcpRateLimitMessage(decision.retryAfterSeconds),
+      kind: "rate-limit",
+      retryAfterSeconds: decision.retryAfterSeconds,
+    }),
+    {
+      status: 429,
+      headers: { "Content-Type": "application/json", "Retry-After": String(decision.retryAfterSeconds) },
+    },
+  );
+}
+
 export async function POST(req: Request) {
-  return handleMcpRequest(req);
+  return mcpRateLimited(req) ?? handleMcpRequest(req);
 }
 
 export async function GET(req: Request) {
@@ -41,5 +64,5 @@ export async function GET(req: Request) {
 }
 
 export async function DELETE(req: Request) {
-  return handleMcpRequest(req);
+  return mcpRateLimited(req) ?? handleMcpRequest(req);
 }

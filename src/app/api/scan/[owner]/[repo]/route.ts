@@ -20,6 +20,7 @@
 import { NextResponse } from "next/server";
 import { API_FAST_PATH_WAIT_MS, runScanLoop } from "@/lib/chunks";
 import { filterHistoryFindings } from "@/lib/scan-state";
+import { clientIp } from "@/lib/scan-rate-limit";
 import { ScanError } from "@/lib/scan";
 import type { SecretFinding } from "@/lib/types";
 
@@ -68,6 +69,11 @@ export async function GET(
       cursor: cursor || null,
       budgetMs: API_FAST_PATH_WAIT_MS,
       historyFindings,
+      // CPU fix: the loop checks the finished-report cache first
+      // (a repeat scan of an unchanged HEAD costs ~0 CPU and no
+      // rate-limit charge), then charges a new scan to this IP's
+      // hourly budget only when a full scan actually runs.
+      clientIp: clientIp(req),
     });
     if (result.status === "done" && result.report) {
       return NextResponse.json(result.report);
