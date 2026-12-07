@@ -94,7 +94,15 @@
 //   6. bad owner/repo format and a missing repo return plain-English
 //      errors, never a stack trace
 //   7. the config snippets shown on the human pages are valid JSON
-//   8. GET /mcp answers 405 (stateless server holds no SSE stream)
+//   8. GET /mcp content negotiation (SEO fix, Dec 2026): a GET that
+//      asks for text/html returns the 200 HTML guide page (the
+//      end-to-end site tour for AI assistants); a GET that does NOT
+//      ask for HTML goes to the MCP transport, which answers 4xx
+//      (406 without an SSE Accept header) because the stateless
+//      server holds no stream open. 405 is the same refusal on
+//      other SDK versions. The guide page itself is checked here
+//      too: the four tool names, the config snippets, the example
+//      report links, and the no-storage promise, with no em dashes.
 //
 // Exit 0 = all checks pass. Any failure prints FAIL and exits 1.
 
@@ -385,12 +393,26 @@ async function main() {
     check(`config snippet for ${s.client} is valid JSON pointing at /mcp`, valid, s.json);
   }
 
-  // 8. GET /mcp: stateless server holds no SSE stream, so a plain GET
-  // (no SSE Accept header) is refused with a 4xx. 406 = the transport
-  // wants text/event-stream for a stream it cannot open statelessly;
-  // 405 is the same refusal on other SDK versions.
-  const getRes = await fetch(MCP_URL);
-  check("GET /mcp answers 4xx (stateless, no SSE stream)", getRes.status === 405 || getRes.status === 406, `got ${getRes.status}`);
+  // 8. GET /mcp content negotiation: HTML gets the guide page, anything
+  // else goes to the MCP transport and is refused with a 4xx. 406 =
+  // the transport wants text/event-stream for a stream it cannot open
+  // statelessly; 405 is the same refusal on other SDK versions.
+  // The Accept below is explicit (application/json, not HTML) so the
+  // check exercises the endpoint path, not the page.
+  const getRes = await fetch(MCP_URL, { headers: { Accept: "application/json" } });
+  check("GET /mcp without HTML Accept answers 4xx (stateless, no SSE stream)", getRes.status === 405 || getRes.status === 406, `got ${getRes.status}`);
+
+  // 8b. The guide page: GET with Accept text/html returns 200 HTML
+  // carrying the end-to-end site tour.
+  const getHtml = await fetch(MCP_URL, { headers: { Accept: "text/html" } });
+  const guideHtml = await getHtml.text();
+  check("GET /mcp with Accept text/html returns 200 HTML", getHtml.ok && (getHtml.headers.get("content-type") ?? "").includes("text/html"), `got ${getHtml.status}`);
+  check("guide page names the four MCP tools", ["scan_repo", "get_report", "resume_scan", "list_checks"].every((t) => guideHtml.includes(t)), guideHtml.slice(0, 200));
+  check("guide page carries the MCP config snippets", guideHtml.includes("https://git-secure.com/mcp") && guideHtml.includes("mcpServers"), "no mcpServers snippet found");
+  check("guide page links the example reports", ["/Squ1zM0/GitSecure", "/Squ1zM0/TechDirect", "/torvalds/linux", "/DefinitelyTyped/DefinitelyTyped", "/actions/checkout"].every((u) => guideHtml.includes(u)));
+  check("guide page lists every scan route", ["/api/scan/start", "/api/scan/chunk", "/api/scan/{owner}/{repo}"].every((r) => guideHtml.includes(r)));
+  check("guide page states the no-storage promise", /never shown in full/i.test(guideHtml) && /never stored/i.test(guideHtml));
+  check("guide page has no em dashes", !guideHtml.includes("\u2014"));
 
   await client.close();
   console.log(`\nMCP test: ${passed} checks passed${process.exitCode ? " (FAILURES above)" : ""}.`);
