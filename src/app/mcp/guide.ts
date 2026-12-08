@@ -214,7 +214,7 @@ ${snippets}
 <h2>Example reports</h2>
 <p>These five reports are also in the sitemap. The first two carry the scores measured live by the project's own test suite.</p>
 <ul>
-<li><a href="/Squ1zM0/GitSecure">Squ1zM0/GitSecure</a> - the project itself. Live score 100/A: 60 secrets counted, all triaged likely-test-key (deliberate fixtures, 29 in the current files and 31 history-only, one of them the old test-token literal from an earlier commit), 0 vulnerabilities, 0 posture issues.</li>
+<li><a href="/Squ1zM0/GitSecure">Squ1zM0/GitSecure</a> - the project itself. Live score 100/A: 59 secrets counted, all triaged likely-test-key (deliberate fixtures, 29 in the current files and 30 history-only), 0 vulnerabilities, 0 posture issues.</li>
 <li><a href="/Squ1zM0/TechDirect">Squ1zM0/TechDirect</a> - the long-standing live test case. Live score 66/C: 0 secrets, 4 dependency vulnerabilities, 6 posture issues, 2,802 files, 62 history commits.</li>
 <li><a href="/torvalds/linux">torvalds/linux</a> - the Linux kernel, the large-repo case: tens of thousands of files across many chunks.</li>
 <li><a href="/DefinitelyTyped/DefinitelyTyped">DefinitelyTyped/DefinitelyTyped</a> - the other large-repo case, with a long history.</li>
