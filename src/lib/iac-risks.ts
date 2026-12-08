@@ -25,7 +25,8 @@ type IacRuleId =
   | "s3-unencrypted"
   | "sg-open-ingress"
   | "iam-wildcard"
-  | "ebs-rds-unencrypted";
+  | "ebs-rds-unencrypted"
+  | "elb-old-tls-policy";
 
 type K8sRuleId =
   | "privileged"
@@ -44,6 +45,26 @@ type K8sRuleId =
 
 function isTf(path: string): boolean {
   return /\.tf$/.test(path) || /\.hcl$/.test(path);
+}
+
+/** True when an ELB security policy still allows TLS 1.0 or 1.1:
+ *  any policy whose name carries TLS-1-0 or TLS-1-1, the forward
+ *  secrecy policies built on 1.0/1.1, or the 2016-08 policy (TLS
+ *  1.0). TLS 1.2 and 1.3 policies are clean. */
+function elbPolicyIsOld(policy: string): boolean {
+  if (policy === "ELBSecurityPolicy-2016-08") return true;
+  if (/TLS-1-[01]\b/.test(policy)) return true;
+  if (/FS-1-[01]\b/.test(policy)) return true;
+  return false;
+}
+
+/** True when the file is a CloudFormation template declaring an
+ *  ELBv2 listener. Only such files are read for the listener TLS
+ *  policy, so a policy string in unrelated YAML or JSON is never
+ *  flagged. */
+function isCfnListener(file: { path: string; content: string }): boolean {
+  if (!/\.(ya?ml|json)$/i.test(file.path)) return false;
+  return /AWS::ElasticLoadBalancingV2::Listener/.test(file.content);
 }
 
 function isYaml(path: string): boolean {
@@ -195,6 +216,31 @@ function pushIac(
 export function scanTextForIacRisks(file: { path: string; content: string }): PostureIssue[] {
   const findings: PostureIssue[] = [];
   if (!file.content) return findings;
+  // CloudFormation ELBv2 listener with an old TLS policy. This
+  // branch runs before the Terraform guard because a template is
+  // YAML or JSON, not HCL. Only files that declare a listener are
+  // read.
+  if (isCfnListener(file)) {
+    const cfnSeen = new Set<string>();
+    file.content.split("\n").forEach((line, idx) => {
+      const t = line.trim();
+      if (t.startsWith("#") || t.startsWith("//")) return;
+      const m = /SslPolicy["']?\s*[:=]\s*["']?([A-Za-z0-9-]+)/.exec(line);
+      if (!m) return;
+      if (!elbPolicyIsOld(m[1])) return;
+      pushIac(
+        findings,
+        cfnSeen,
+        file,
+        "elb-old-tls-policy",
+        `Load balancer uses old TLS policy ${m[1]}`,
+        "medium",
+        `This listener sets SslPolicy to ${m[1]}, which still allows TLS 1.0 or 1.1, so clients can negotiate a TLS version with known attacks.`,
+        "Set SslPolicy to a current policy such as ELBSecurityPolicy-TLS13-1-2-2021-06.",
+        idx + 1,
+      );
+    });
+  }
   if (!isTf(file.path)) return findings;
   const lines = file.content.split("\n");
   const seen = new Set<string>();
@@ -370,6 +416,29 @@ export function scanTextForIacRisks(file: { path: string; content: string }): Po
       );
     });
   }
+
+  // ELB listener with an old TLS policy. Only an explicit ssl_policy
+  // line counts; a listener with no ssl_policy uses the AWS default
+  // (TLS 1.2), so its absence is clean. Limitation: a policy set
+  // through a variable or a module is not resolved.
+  const elbPolicyRe = /\bssl_policy\s*=\s*"([^"]+)"/;
+  lines.forEach((line, idx) => {
+    if (isComment(line)) return;
+    const m = elbPolicyRe.exec(line);
+    if (!m) return;
+    if (!elbPolicyIsOld(m[1])) return;
+    pushIac(
+      findings,
+      seen,
+      file,
+      "elb-old-tls-policy",
+      `Load balancer uses old TLS policy ${m[1]}`,
+      "medium",
+      `This listener sets ssl_policy to ${m[1]}, which still allows TLS 1.0 or 1.1, so clients can negotiate a TLS version with known attacks.`,
+      "Set ssl_policy to a current policy such as ELBSecurityPolicy-TLS13-1-2-2021-06.",
+      idx + 1,
+    );
+  });
 
   return findings;
 }

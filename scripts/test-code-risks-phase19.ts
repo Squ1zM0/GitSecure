@@ -127,6 +127,52 @@ check("web config: JWT sign with none algorithm flagged", has(scanOne("app.js", 
 const rs256Jwt = scanOne("app.js", j("jwt.", "sign", "(", "payload", ", ", "secret", ", ", "{ algorithm: ", '"RS256"', " }", ")"));
 check("web config: JWT sign with RS256 is clean of jwt-none", !has(rs256Jwt, "jwt-none") && has(rs256Jwt, "pq-jwt-alg"));
 
+// --- Phase 25: insecure transport schemes ---
+const wsHit = scanOne("app.js", j("new WebSocket(", '"ws', "://example.com/feed", '")'));
+check("insecure scheme: ws:// WebSocket flagged", has(wsHit, "tls-insecure-scheme"));
+check("insecure scheme: ws fix names wss", wsHit.some((f) => f.id.startsWith("code-risk-tls-insecure-scheme-") && f.fix.includes("wss://")), wsHit.map((f) => f.fix).join("; "));
+check("insecure scheme: ftp:// flagged", has(scanOne("app.py", j("ftp.", "connect", "(", '"ftp', "://files.example.com/data", '")')), "tls-insecure-scheme"));
+const ftpHit = scanOne("app.py", j("ftp.", "connect", "(", '"ftp', "://files.example.com/data", '")'));
+check("insecure scheme: ftp fix names ftps or sftp", ftpHit.some((f) => f.id.startsWith("code-risk-tls-insecure-scheme-") && /ftps|sftp/.test(f.fix)), ftpHit.map((f) => f.fix).join("; "));
+check("insecure scheme: ldap:// flagged", has(scanOne("app.py", j("ldap.", "initialize", "(", '"ldap', "://directory.example.com", '")')), "tls-insecure-scheme"));
+check("insecure scheme: git:// clone flagged", has(scanOne("app.js", j("git.", "clone", "(", '"git', "://github.com/x/y", '"', ")")), "tls-insecure-scheme"));
+check("insecure scheme: telnet:// flagged", has(scanOne("app.py", j("telnetlib.", "Telnet", "(", '"telnet', "://host.example.com", '")')), "tls-insecure-scheme"));
+check("insecure scheme: wss:// is clean", scanOne("app.js", j("new WebSocket(", '"wss', "://example.com/feed", '")')).length === 0);
+check("insecure scheme: ftps:// is clean", scanOne("app.py", j("ftp.", "connect", "(", '"ftps', "://files.example.com/data", '")')).length === 0);
+check("insecure scheme: ldaps:// is clean", scanOne("app.py", j("ldap.", "initialize", "(", '"ldaps', "://directory.example.com", '")')).length === 0);
+check("insecure scheme: ws:// localhost is clean", scanOne("app.js", j("new WebSocket(", '"ws', "://localhost:8080/feed", '")')).length === 0);
+check("insecure scheme: ws:// 127.0.0.1 is clean", scanOne("app.js", j("new WebSocket(", '"ws', "://127.0.0.1:8080/feed", '")')).length === 0);
+check("insecure scheme: URL with no network call is clean", scanOne("app.js", j("const url = ", '"ws', "://example.com/feed", '"', ";")).length === 0);
+check("insecure scheme: commented line is clean", scanOne("app.js", j("// ", "fetch(", '"ws', "://example.com/feed", '")')).length === 0);
+
+// --- Phase 25: OAuth ---
+check("oauth: redirect_uri wildcard flagged", has(scanOne("app.js", j("redirect_uri", "=", '"https://', "*.example.com/callback", '"')), "oauth-wildcard-redirect"));
+check("oauth: redirect_uri http callback flagged", has(scanOne("app.js", j("redirect_uri", "=", '"http', "://auth.example.com/callback", '"')), "oauth-wildcard-redirect"));
+check("oauth: redirect_uri https callback is clean", scanOne("app.js", j("redirect_uri", "=", '"https', "://auth.example.com/callback", '"')).length === 0);
+check("oauth: redirect_uri localhost http callback is clean", scanOne("app.js", j("redirect_uri", "=", '"http', "://localhost:8080/callback", '"')).length === 0);
+check("oauth: redirect_uri commented is clean", scanOne("app.js", j("// ", "redirect_uri", "=", '"https://', "*.example.com/callback", '"')).length === 0);
+check("oauth: response_type token flagged", has(scanOne("app.js", j("response_type", "=", '"to', 'ken"')), "oauth-implicit-flow"));
+check("oauth: responseType token flagged", has(scanOne("app.js", j("responseType", ": ", '"to', 'ken"')), "oauth-implicit-flow"));
+check("oauth: response_type code is clean", scanOne("app.js", j("response_type", "=", '"code"')).length === 0);
+check("oauth: response_type commented is clean", scanOne("app.js", j("// ", "response_type", "=", '"to', 'ken"')).length === 0);
+
+// --- Phase 25: TLS config depth ---
+check("tls config: Node minVersion TLSv1 flagged", has(scanOne("app.js", j("createSecureContext({ minVersion: ", '"TLS', 'v1"', " })")), "tls-weak-version"));
+check("tls config: Node minVersion TLSv1.1 flagged", has(scanOne("app.js", j("createSecureContext({ minVersion: ", '"TLS', 'v1.1"', " })")), "tls-weak-version"));
+check("tls config: Node minVersion TLSv1.2 is clean", scanOne("app.js", j("createSecureContext({ minVersion: ", '"TLS', 'v1.2"', " })")).length === 0);
+check("tls config: Node minVersion TLSv1.3 is clean", scanOne("app.js", j("createSecureContext({ minVersion: ", '"TLS', 'v1.3"', " })")).length === 0);
+check("tls config: Python minimum_version TLSv1.1 flagged", has(scanOne("app.py", j("ctx.minimum_version = ssl.", "PROTOCOL_TLS", "v1_1")), "tls-weak-version"));
+check("tls config: Python minimum_version TLSv1.2 is clean", scanOne("app.py", j("ctx.minimum_version = ssl.", "PROTOCOL_TLS", "v1_2")).length === 0);
+check("tls config: nginx ssl_protocols TLSv1 flagged", has(scanOne("nginx.conf", j("ssl_protocols ", "TLSv1 TLSv1.2 TLSv1.3;")), "tls-weak-version"));
+check("tls config: nginx ssl_protocols TLSv1.1 flagged", has(scanOne("nginx.conf", j("ssl_protocols ", "TLSv1.1 TLSv1.2;")), "tls-weak-version"));
+check("tls config: nginx ssl_protocols modern is clean", scanOne("nginx.conf", j("ssl_protocols ", "TLSv1.2 TLSv1.3;")).length === 0);
+check("tls config: nginx ssl_protocols commented is clean", scanOne("nginx.conf", j("# ssl_protocols ", "TLSv1 TLSv1.2;")).length === 0);
+check("tls config: Apache SSLProtocol +TLSv1 flagged", has(scanOne("httpd.conf", j("SSLProtocol ", "+TLS", "v1 +TLSv1.2")), "tls-weak-version"));
+check("tls config: Apache SSLProtocol all flagged", has(scanOne("httpd.conf", j("SSLProtocol all -SSLv2 -SSLv3")), "tls-weak-version"));
+check("tls config: Apache SSLProtocol all with old disabled is clean", scanOne("httpd.conf", j("SSLProtocol all -SSLv2 -SSLv3 -TLSv1 -TLSv1.1")).length === 0);
+check("tls config: Apache SSLProtocol modern is clean", scanOne("httpd.conf", j("SSLProtocol -all +TLSv1.2 +TLSv1.3")).length === 0);
+check("tls config: Apache SSLProtocol commented is clean", scanOne("httpd.conf", j("# SSLProtocol +TLSv1")).length === 0);
+
 // --- Other ---
 check("other: SHA pinned action is not a code risk finding", scanOne(".github/workflows/ci.yml", "- uses: actions/checkout@" + FAKE_SHA).length === 0);
 const thirdLine = scanOne("app.py", "import os\n\n" + j("os.", "system", "(", "cmd", ")"));

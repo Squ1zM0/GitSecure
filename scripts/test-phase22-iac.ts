@@ -448,6 +448,77 @@ check(
 );
 
 // ---------------------------------------------------------------------------
+// 3. Phase 25: ELB listener old TLS policy (Terraform + CloudFormation)
+// ---------------------------------------------------------------------------
+
+function tfElb(policy: string): string {
+  return [
+    j('resource "aws_lb_listener" "https" {'),
+    "  load_balancer_arn = aws_lb.default.arn",
+    "  port = 443",
+    '  protocol = "HTTPS"',
+    j("  ssl_policy = ", '"', policy, '"'),
+    "}",
+  ].join("\n");
+}
+
+function cfnListener(policy: string): string {
+  return [
+    "AWSTemplateFormatVersion: 2010-09-09",
+    "Resources:",
+    "  Listener:",
+    j("    Type: AWS::ElasticLoadBalancingV2::", "Listener"),
+    "    Properties:",
+    j("      SslPolicy: ", policy),
+  ].join("\n");
+}
+
+function cfnListenerJson(policy: string): string {
+  return [
+    "{",
+    '  "Resources": {',
+    '    "Listener": {',
+    j('      "Type": "AWS::ElasticLoadBalancingV2::', 'Listener",'),
+    j('      "SslPolicy": "', policy, '"'),
+    "    }",
+    "  }",
+    "}",
+  ].join("\n");
+}
+
+const elbOld = scanTextForIacRisks({ path: "main.tf", content: tfElb("ELBSecurityPolicy-TLS-1-0-2015") });
+check("elb: Terraform TLS 1.0 policy flagged", has(elbOld, "elb-old-tls-policy") && elbOld[0].severity === "medium", elbOld.map((f) => f.title).join("; "));
+check("elb: Terraform TLS 1.1 policy flagged", has(scanTextForIacRisks({ path: "main.tf", content: tfElb("ELBSecurityPolicy-TLS-1-1-2017-01") }), "elb-old-tls-policy"));
+check("elb: Terraform 2016-08 policy flagged", has(scanTextForIacRisks({ path: "main.tf", content: tfElb("ELBSecurityPolicy-2016-08") }), "elb-old-tls-policy"));
+check("elb: Terraform FS 1.1 policy flagged", has(scanTextForIacRisks({ path: "main.tf", content: tfElb("ELBSecurityPolicy-FS-1-1-2019-09") }), "elb-old-tls-policy"));
+check("elb: Terraform TLS 1.2 policy is clean", scanTextForIacRisks({ path: "main.tf", content: tfElb("ELBSecurityPolicy-TLS-1-2-2017-01") }).length === 0);
+check("elb: Terraform TLS 1.3 policy is clean", scanTextForIacRisks({ path: "main.tf", content: tfElb("ELBSecurityPolicy-TLS13-1-2-2021-06") }).length === 0);
+check(
+  "elb: Terraform listener with no ssl_policy is clean",
+  scanTextForIacRisks({
+    path: "main.tf",
+    content: [
+      j('resource "aws_lb_listener" "https" {'),
+      "  load_balancer_arn = aws_lb.default.arn",
+      "  port = 443",
+      '  protocol = "HTTPS"',
+      "}",
+    ].join("\n"),
+  }).length === 0,
+);
+check(
+  "elb: Terraform ssl_policy in a comment is clean",
+  scanTextForIacRisks({ path: "main.tf", content: j("# ssl_policy = ", '"ELBSecurityPolicy-TLS-1-0-2015"') }).length === 0,
+);
+check("elb: CloudFormation YAML TLS 1.0 policy flagged", has(scanTextForIacRisks({ path: "template.yaml", content: cfnListener("ELBSecurityPolicy-TLS-1-0-2015") }), "elb-old-tls-policy"));
+check("elb: CloudFormation JSON TLS 1.1 policy flagged", has(scanTextForIacRisks({ path: "template.json", content: cfnListenerJson("ELBSecurityPolicy-TLS-1-1-2017-01") }), "elb-old-tls-policy"));
+check("elb: CloudFormation TLS 1.2 policy is clean", scanTextForIacRisks({ path: "template.yaml", content: cfnListener("ELBSecurityPolicy-TLS-1-2-2017-01") }).length === 0);
+check(
+  "elb: YAML with an SslPolicy line but no listener is clean",
+  scanTextForIacRisks({ path: "other.yaml", content: j("SslPolicy: ", "ELBSecurityPolicy-TLS-1-0-2015") }).length === 0,
+);
+
+// ---------------------------------------------------------------------------
 // Self-scan: this file must not trip any of the detectors it tests.
 // The Terraform and Kubernetes checks run the file's own text through
 // the scanners under a Terraform / manifest path, so a literal

@@ -215,9 +215,9 @@ async function testLoopCache() {
 
 async function testRateLimit() {
   console.log("--- rate limit ---");
-  check("clientIp takes first x-forwarded-for", clientIp(new Request("http://x/", { headers: { "x-forwarded-for": "1.2.3.4, 5.6.7.8" } })) === "1.2.3.4");
-  check("clientIp falls back to x-real-ip", clientIp(new Request("http://x/", { headers: { "x-real-ip": "9.9.9.9" } })) === "9.9.9.9");
-  check("clientIp without headers is unknown", clientIp(new Request("http://x/")) === "unknown");
+  check("clientIp takes first x-forwarded-for", clientIp(new Request("https://x/", { headers: { "x-forwarded-for": "1.2.3.4, 5.6.7.8" } })) === "1.2.3.4");
+  check("clientIp falls back to x-real-ip", clientIp(new Request("https://x/", { headers: { "x-real-ip": "9.9.9.9" } })) === "9.9.9.9");
+  check("clientIp without headers is unknown", clientIp(new Request("https://x/")) === "unknown");
 
   // Unit level: new-scan bucket.
   resetScanRateLimitsForTests();

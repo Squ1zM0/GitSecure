@@ -16,7 +16,7 @@
 // Accept - without it the cached 200 HTML was served to MCP clients
 // asking for JSON, and the live test's plain-GET check failed with
 // 200 instead of 406.
-import { handleMcpRequest } from "@/lib/mcp";
+import { handleMcpRequest, mcpOriginRejected } from "@/lib/mcp";
 import { renderMcpGuideHtml } from "./guide";
 import { checkMcp, clientIp, mcpRateLimitMessage } from "@/lib/scan-rate-limit";
 
@@ -45,10 +45,12 @@ function mcpRateLimited(req: Request): Response | null {
 }
 
 export async function POST(req: Request) {
-  return mcpRateLimited(req) ?? handleMcpRequest(req);
+  return mcpOriginRejected(req) ?? mcpRateLimited(req) ?? handleMcpRequest(req);
 }
 
 export async function GET(req: Request) {
+  const rejected = mcpOriginRejected(req);
+  if (rejected) return rejected;
   const accept = req.headers.get("accept") ?? "";
   if (accept.includes("text/html")) {
     return new Response(renderMcpGuideHtml(), {
@@ -64,5 +66,5 @@ export async function GET(req: Request) {
 }
 
 export async function DELETE(req: Request) {
-  return mcpRateLimited(req) ?? handleMcpRequest(req);
+  return mcpOriginRejected(req) ?? mcpRateLimited(req) ?? handleMcpRequest(req);
 }

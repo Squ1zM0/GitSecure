@@ -187,7 +187,7 @@ const LIST_CHECKS_TEXT = `What GitSecure checks when it scans a public GitHub re
 1. Leaked secrets - Discord and Slack webhooks, AWS keys, GitHub tokens, Stripe and OpenAI keys, database URLs, private keys, committed .env files, and hardcoded passwords. Checked in the current files AND in the full history (newest-first), because deleting a file does not delete the commit it was in. Every secret finding carries a triage annotation: likely-test-key (an intentional test key - still listed and still counted in the secrets total, with a test-key fix instead of "rotate it"), likely-genuine-leak, or uncertain. Triage looks at the file's path and contents, the key itself (type, size, whether its fingerprint matches a published test key, whether its public half is committed in the same repo), and the detector's own result - but it never removes a finding. Triage DOES change how much a finding counts toward the score, because the score has to reflect real risk: a likely-test-key deducts nothing, an uncertain finding deducts at half weight, and a likely-genuine-leak - or a finding with no triage annotation - deducts at full weight. The report shows the breakdown (how many secrets were excluded as test keys, how many counted at half weight, how many at full weight) and the score the old full-weight rule would have given, so the adjustment is always checkable. Every secret finding also carries a secret usage note - in use vs dead end: whether anything in the repo still references the key, by the key's own name (its variable or env name, key filename, or config key) and never by the secret value itself. A reference from non-test code means the key is in use (and can upgrade a test-key verdict when it comes from production code); references from tests alone do not count as in use; a key nothing anywhere references is a dead end. For secrets found in history, usage is checked against the current files only.
 2. Frameworks - what the repo is built with (Next.js, React, Vite, Django, Flask, FastAPI, Rust crates, Go, Rails, Laravel, Spring, ASP.NET Core and more), with exact versions taken from lockfiles where possible. Unpinned versions (* or latest) are flagged; when a version cannot be determined, the report says so instead of guessing.
 3. Dependency flaws - known vulnerabilities in direct and transitive dependencies, checked against OSV.dev, a free public database of known software flaws. Each one comes with a plain summary, a severity score, and the version that fixes it.
-4. Security posture: missing SECURITY.md, no Dependabot config, .gitignore gaps, risky GitHub Actions patterns (pull_request_target, write-all permissions, secrets echoed into logs, unpinned third-party actions, script injection, secrets passed to third-party actions), dangerous code patterns, container hardening, exposed files, and install scripts.
+4. Security posture: missing SECURITY.md, no Dependabot config, .gitignore gaps, risky GitHub Actions patterns (pull_request_target, write-all permissions, secrets echoed into logs, unpinned third-party actions, script injection, secrets passed to third-party actions), dangerous code patterns, insecure transport schemes (plain HTTP, unencrypted WebSocket, FTP, LDAP, git and telnet URLs in network calls), OAuth redirect and implicit-flow mistakes, weak TLS versions in code and in nginx, Apache, and load-balancer config, container hardening, exposed files, and install scripts.
 
 What you get back from a scan is the FULL report: a score from 0 to 100, a letter grade, counts, a one-paragraph summary, and the full detail - file names, line numbers, redacted secret fragments, framework versions, and vulnerability IDs with the version that fixes each one. Secrets are never shown in full, only as redacted fragments.
 
@@ -197,6 +197,30 @@ Scan notes:
 - Full advisory detail (a plain summary, a severity score, and the version that fixes it) is fetched for every advisory found, and the flaw check covers every pinned dependency. A scan runs as stateless chunks: small repos answer in one call, about 15 seconds; a large repo keeps running and the tool says so with its live progress and a cursor - call resume_scan with that cursor to continue it from the last finished chunk. A scan in progress keeps its partial findings in a short-lived server store (redacted fragments only), deleted when the scan finishes or after 7 days; a restart never loses a scan. A finished report is cached for up to 7 days for the exact repo version (HEAD) it was scanned from, so re-scanning an unchanged repo is instant; when the repo moves, the next scan runs fresh. The cache holds only what the report already shows - redacted fragments, never a secret in full.
 - Unauthenticated GitHub API is 60 requests/hour; a scan uses roughly 7 API calls plus raw file fetches. If GitHub's request limit is hit, scans fail with a plain-English rate-limit error - try again in a few minutes.
 - GitSecure is not a replacement for GitHub Advanced Security.`;
+
+/** Phase 25: Origin validation for the MCP HTTP endpoints. The
+ *  endpoint is public and stateless with no user credentials, so
+ *  this is hardening, not access control, and the MCP spec
+ *  recommends it for browser-reachable servers. Desktop clients
+ *  (Claude, Cursor, VS Code) send no Origin header, so an absent
+ *  Origin is allowed. A present Origin must be one of the site's
+ *  own production origins; anything else is rejected with a plain
+ *  403 before the transport or the rate limit sees it. Returns the
+ *  403 response when the request must be refused, else null. */
+const MCP_ALLOWED_ORIGINS = new Set(["https://git-secure.com", "https://www.git-secure.com"]);
+
+export function mcpOriginRejected(req: Request): Response | null {
+  const origin = req.headers.get("origin");
+  if (!origin) return null;
+  if (MCP_ALLOWED_ORIGINS.has(origin.trim())) return null;
+  return new Response(
+    JSON.stringify({
+      error: "That request came from a different website, so GitSecure will not answer it here. MCP clients should call https://git-secure.com/mcp directly, not through another site.",
+      kind: "forbidden",
+    }),
+    { status: 403, headers: { "Content-Type": "application/json" } },
+  );
+}
 
 export function createMcpServer(clientIpForRateLimit?: string): McpServer {
   const server = new McpServer(

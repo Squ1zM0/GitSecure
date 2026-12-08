@@ -161,7 +161,10 @@ interface Rule {
   title: string;
   severity: Severity;
   category: CodeRiskCategory;
-  fix: string;
+  /** Usually a fixed string. A rule whose fix depends on what was
+   *  found (per-scheme replacement, Phase 25) passes a function
+   *  instead; the dispatcher calls it with the hit. */
+  fix: string | ((hit: RuleHit) => string);
   detail: (hit: RuleHit) => string;
   match: (line: string, lang: Lang, path?: string) => RuleHit | null;
 }
@@ -618,6 +621,56 @@ const RULES: Rule[] = [
     },
   },
   {
+    // Phase 25: OAuth redirect mistakes. A redirect_uri that
+    // accepts any host (a wildcard) or that points at plain http
+    // lets an attacker steal the authorization code or token. The
+    // match is deliberately narrow: the redirect_uri key with a
+    // wildcard or an http:// value on the same line. localhost
+    // callbacks are clean, as they are for the plain-http check:
+    // native apps use them by design.
+    id: "oauth-wildcard-redirect",
+    title: "OAuth redirect accepts any host or plain HTTP",
+    severity: "medium",
+    category: "web-config",
+    fix: "Register one exact https callback URL per client and reject anything else.",
+    detail: (hit) => `The OAuth redirect_uri ${hit.sink}, so an authorization code or token can be sent somewhere the app did not intend.`,
+    match: (line, lang) => {
+      if (!lang.code) return null;
+      // A commented-out redirect is not live code.
+      if (/^\s*(\/\/|#|\*)/.test(line)) return null;
+      const m = /redirect_uri\s*["'\s:=]+["']([^"'`]+)["']/.exec(line);
+      if (!m) return null;
+      const value = m[1];
+      if (value.includes("*")) return { sink: "contains a wildcard" };
+      if (/^http:\/\//i.test(value)) {
+        const host = value.slice("http://".length).toLowerCase().split(/[/:?]/)[0];
+        if (host === "localhost" || host === "127.0.0.1" || host.endsWith(".local")) return null;
+        return { sink: "uses plain http" };
+      }
+      return null;
+    },
+  },
+  {
+    // Phase 25: OAuth implicit flow. response_type=token returns
+    // the token in the URL fragment, where it leaks into browser
+    // history, logs, and referrer headers. The authorization code
+    // flow with PKCE is the replacement.
+    id: "oauth-implicit-flow",
+    title: "OAuth implicit flow returns tokens in the URL",
+    severity: "medium",
+    category: "web-config",
+    fix: "Use the authorization code flow with PKCE instead of response_type=token.",
+    detail: () => "The OAuth flow returns tokens in the URL fragment, where they leak into browser history, server logs, and referrer headers.",
+    match: (line, lang) => {
+      if (!lang.code) return null;
+      // A commented-out flow is not live code.
+      if (/^\s*(\/\/|#|\*)/.test(line)) return null;
+      if (/response_type\s*["'\s:=]+["']token["']/i.test(line)) return { sink: "response_type token" };
+      if (/responseType\s*[:=]\s*["']token["']/i.test(line)) return { sink: "responseType token" };
+      return null;
+    },
+  },
+  {
     // Phase 22, siteprobe port: a Server or X-Powered-By header
     // that carries a version tells anyone who sees a response
     // exactly which software version runs the site. Only a value
@@ -680,6 +733,47 @@ const RULES: Rule[] = [
     },
   },
   {
+    id: "tls-insecure-scheme",
+    title: "Insecure transport scheme used for a network call",
+    severity: "medium",
+    category: "tls",
+    fix: (hit) => {
+      const scheme = hit.sink.split("://")[0];
+      switch (scheme) {
+        case "ws":
+          return "Use wss:// (WebSocket over TLS) instead of ws://.";
+        case "ftp":
+          return "Use ftps:// or sftp instead of plain ftp://.";
+        case "ldap":
+          return "Use ldaps:// instead of plain ldap://.";
+        case "git":
+          return "Fetch over https or ssh instead of the git:// protocol.";
+        case "telnet":
+          return "Use ssh instead of telnet.";
+        default:
+          return "Use the encrypted form of this protocol.";
+      }
+    },
+    detail: (hit) => `A network call uses ${hit.sink.split("://")[0]}://, so the traffic is readable and alterable in transit.`,
+    match: (line, lang) => {
+      if (!lang.code) return null;
+      // A commented-out URL is not live code.
+      if (/^\s*(\/\/|#|\*)/.test(line)) return null;
+      // The scheme list is written as an alternation inside the
+      // pattern, so this file never holds a literal insecure URL
+      // next to its match, which would trip the detector.
+      // Limitation, shared with tls-plain-http: the URL must sit
+      // directly after its opening quote. A URL buried mid-string
+      // (for example "git clone git://...") is not matched.
+      const m = /["'`](ws|ftp|ldap|git|telnet):\/\/([^/"'`\s]+)/.exec(line);
+      if (!m) return null;
+      const host = m[2].toLowerCase().split(":")[0];
+      if (host === "localhost" || host === "127.0.0.1" || host.endsWith(".local")) return null;
+      if (!/(fetch|axios|requests?|http\.|urlopen|get|post|clone|websocket|connect|socket|ftp|ldap|telnet)\b/i.test(line)) return null;
+      return { sink: `${m[1]}://${host}` };
+    },
+  },
+  {
     id: "tls-weak-version",
     title: "Weak TLS version allowed",
     severity: "medium",
@@ -694,6 +788,9 @@ const RULES: Rule[] = [
       if (weakTls1.test(line)) return { sink: "TLSv1" };
       if (/TLSv1_[01]\b/.test(line)) return { sink: "TLSv1.0/1.1" };
       if (lang.go && /TLSVersion10|TLSVersion11/.test(line)) return { sink: "old TLS version" };
+      // Phase 25: Node minVersion below 1.2. "TLSv1.2" and "TLSv1.3"
+      // do not match: the closing quote must follow TLSv1 or TLSv1.1.
+      if (lang.js && /minVersion\s*[:=]\s*["']TLSv1(\.1)?["']/.test(line)) return { sink: "TLSv1 minVersion" };
       return null;
     },
   },
@@ -1487,12 +1584,79 @@ function scanWebConfigFile(path: string, content: string): PostureIssue[] {
     });
   }
 
-  // Apache TraceEnable On: the TRACE method stays enabled, which
-  // allows cross-site tracing. Off (or absent) is clean. nginx
-  // has no equivalent directive and is deliberately not covered:
-  // TRACE is on there unless blocked, and the absence of a block
-  // is not a finding.
+  // Phase 25: nginx ssl_protocols allowing TLS 1.0 or 1.1. The
+  // tokens are compared exactly, so TLSv1.2 and TLSv1.3 are clean
+  // and a commented line (leading #) never matches.
+  if (isNginx) {
+    content.split("\n").forEach((line, idx) => {
+      const m = /^\s*ssl_protocols\s+([^;]+);/i.exec(line);
+      if (!m) return;
+      const weak = m[1]
+        .split(/\s+/)
+        .filter(Boolean)
+        .filter((t) => /^TLSv1(\.1)?$/i.test(t));
+      if (weak.length === 0) return;
+      findings.push({
+        id: `code-risk-tls-weak-version-${slug}-${idx + 1}`,
+        title: "nginx allows an old TLS version",
+        severity: "medium",
+        detail: `${path} sets ssl_protocols with ${weak.join(", ")}, so clients can still negotiate a TLS version with known attacks.`,
+        fix: "Set ssl_protocols to TLSv1.2 TLSv1.3 only.",
+        category: "tls",
+        file: path,
+        line: idx + 1,
+      });
+    });
+  }
+
+  // Phase 25: Apache SSLProtocol allowing TLS 1.0 or 1.1. Three
+  // shapes count: an explicit +TLSv1 or +TLSv1.1, a bare TLSv1 or
+  // TLSv1.1 token, and "all" without both -TLSv1 and -TLSv1.1,
+  // because "all" enables every version the build supports.
+  // -all plus only TLSv1.2/1.3, and all with both old versions
+  // disabled, are clean. A commented line never matches.
   const isApache = [".htaccess", "httpd.conf", "apache2.conf"].includes(base) || /\.conf$/i.test(base);
+  if (isApache) {
+    content.split("\n").forEach((line, idx) => {
+      const m = /^\s*SSLProtocol\s+(.+?)\s*$/i.exec(line);
+      if (!m) return;
+      const tokens = m[1].split(/\s+/).filter(Boolean);
+      let allowsOld = false;
+      let allPresent = false;
+      let disabledV1 = false;
+      let disabledV11 = false;
+      for (const tok of tokens) {
+        const lower = tok.toLowerCase();
+        if (lower === "all") {
+          allPresent = true;
+          continue;
+        }
+        if (lower === "-all") continue;
+        const neg = lower.startsWith("-");
+        const name = lower.replace(/^[+-]/, "");
+        if (name === "tlsv1" || name === "tlsv1.0") {
+          if (neg) disabledV1 = true;
+          else allowsOld = true;
+        }
+        if (name === "tlsv1.1") {
+          if (neg) disabledV11 = true;
+          else allowsOld = true;
+        }
+      }
+      if (allPresent && !(disabledV1 && disabledV11)) allowsOld = true;
+      if (!allowsOld) return;
+      findings.push({
+        id: `code-risk-tls-weak-version-${slug}-${idx + 1}`,
+        title: "Apache allows an old TLS version",
+        severity: "medium",
+        detail: `${path} sets SSLProtocol to allow TLS 1.0 or 1.1, so clients can still negotiate a TLS version with known attacks.`,
+        fix: "Set SSLProtocol to -all +TLSv1.2 +TLSv1.3.",
+        category: "tls",
+        file: path,
+        line: idx + 1,
+      });
+    });
+  }
   if (isApache) {
     content.split("\n").forEach((line, idx) => {
       if (/^\s*TraceEnable\s+On\b/i.test(line)) {
@@ -1543,7 +1707,7 @@ export function scanTextForCodeRisks(file: { path: string; content: string }): P
         title: rule.title,
         severity: rule.severity,
         detail: rule.detail(hit),
-        fix: rule.fix,
+        fix: typeof rule.fix === "function" ? rule.fix(hit) : rule.fix,
         category: rule.category,
         file: file.path,
         line: lineNo,

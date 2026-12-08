@@ -1,7 +1,7 @@
 // Alias for the canonical MCP endpoint (/mcp). Same handler, same
 // stateless Streamable HTTP transport, full reports to anyone. Document
 // /mcp as canonical; this alias exists for clients that expect /api/*.
-import { handleMcpRequest } from "@/lib/mcp";
+import { handleMcpRequest, mcpOriginRejected } from "@/lib/mcp";
 import { checkMcp, clientIp, mcpRateLimitMessage } from "@/lib/scan-rate-limit";
 
 export const maxDuration = 60;
@@ -25,13 +25,13 @@ function mcpRateLimited(req: Request): Response | null {
 }
 
 export async function POST(req: Request) {
-  return mcpRateLimited(req) ?? handleMcpRequest(req);
+  return mcpOriginRejected(req) ?? mcpRateLimited(req) ?? handleMcpRequest(req);
 }
 
 export async function GET(req: Request) {
-  return handleMcpRequest(req);
+  return mcpOriginRejected(req) ?? handleMcpRequest(req);
 }
 
 export async function DELETE(req: Request) {
-  return mcpRateLimited(req) ?? handleMcpRequest(req);
+  return mcpOriginRejected(req) ?? mcpRateLimited(req) ?? handleMcpRequest(req);
 }

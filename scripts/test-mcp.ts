@@ -415,6 +415,23 @@ async function main() {
   check("guide page states the no-storage promise", /never shown in full/i.test(guideHtml) && /never stored in full/i.test(guideHtml) && /cached for up to 7 days/i.test(guideHtml));
   check("guide page has no em dashes", !guideHtml.includes("\u2014"));
 
+  // 8c. Origin validation (Phase 25): an absent Origin and the
+  // site's own origins are allowed; any other Origin is a plain 403,
+  // before the transport or the rate limit sees it. The plain-GET
+  // check above already proves the absent-Origin case.
+  const evilGet = await fetch(MCP_URL, { headers: { Accept: "application/json", Origin: "https://evil.example" } });
+  check("GET /mcp with an off-site Origin answers 403", evilGet.status === 403, `got ${evilGet.status}`);
+  const evilGuide = await fetch(MCP_URL, { headers: { Accept: "text/html", Origin: "https://evil.example" } });
+  check("GET /mcp guide with an off-site Origin answers 403", evilGuide.status === 403, `got ${evilGuide.status}`);
+  const ownGet = await fetch(MCP_URL, { headers: { Accept: "application/json", Origin: "https://git-secure.com" } });
+  check("GET /mcp with the site Origin answers 4xx (transport, not 403)", ownGet.status === 405 || ownGet.status === 406, `got ${ownGet.status}`);
+  const wwwGet = await fetch(MCP_URL, { headers: { Accept: "application/json", Origin: "https://www.git-secure.com" } });
+  check("GET /mcp with the www Origin answers 4xx (transport, not 403)", wwwGet.status === 405 || wwwGet.status === 406, `got ${wwwGet.status}`);
+  const evilApi = await fetch(`${BASE}/api/mcp`, { headers: { Accept: "application/json", Origin: "https://evil.example" } });
+  check("GET /api/mcp with an off-site Origin answers 403", evilApi.status === 403, `got ${evilApi.status}`);
+  const evilPost = await fetch(MCP_URL, { method: "POST", headers: { "Content-Type": "application/json", Origin: "https://evil.example" }, body: "{}" });
+  check("POST /mcp with an off-site Origin answers 403", evilPost.status === 403, `got ${evilPost.status}`);
+
   await client.close();
   console.log(`\nMCP test: ${passed} checks passed${process.exitCode ? " (FAILURES above)" : ""}.`);
 }
