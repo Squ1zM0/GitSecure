@@ -19,7 +19,7 @@
 //      Phase 22: 66, not 73 - two genuine new findings (low
 //      no-precommit-secret-scan, medium workflow-missing-permissions
 //      in network-validation.yml, both verified by hand).
-//   5. tools/call scan_repo Squ1zM0/GitSecure returns 100/A with 59 secrets
+//   5. tools/call scan_repo Squ1zM0/GitSecure returns 100/A with 60 secrets
 //      counted — and the response DOES carry the full detail (file names,
 //      line numbers, redacted fragments) while containing NO full fake
 //      secret anywhere (redaction rule, proved on a repo WITH findings).
@@ -291,15 +291,18 @@ async function main() {
   // (test-results/independent-check/gitleaks-2026-11-27.md), first
   // counted in Phase 18. All 39 triage likely-test-key.
   // Phase 22 follow-ups (predicted by the local probe running the real
-  // scan functions, to be confirmed live): 59, not 39. The +20 are the
+  // scan functions, to be confirmed live): 60, not 39. The +20 are the
   // leakferret widened hardcoded-password keywords (token, private_key
   // and the rest) firing on fake-secret assignments in test and fixture
-  // files only, HEAD 29 plus history 30 over 73 commits. All 59 triage
-  // likely-test-key, so the score stays 100/A.
-  check("scan_repo GitSecure score 100 / grade A (Phase 22 follow-ups: 59 secrets, all test keys, 0 vulns, 0 posture — see header note)", gsReport?.score === 100 && gsReport?.grade === "A", `got ${gsReport?.score}/${gsReport?.grade}`);
-  check("scan_repo GitSecure counts 59 secrets", gsReport?.counts?.secrets === 59, `got ${gsReport?.counts?.secrets}`);
+  // files only, HEAD 29 plus history 31 over 87 commits. The +1 over
+  // the old 59 is Phase 25: the CPU-fix test's "test-token" literal,
+  // removed from the current files but still sitting in commit 9f0eda4,
+  // so the full-history scan still counts it once (history-only).
+  // All 60 triage likely-test-key, so the score stays 100/A.
+  check("scan_repo GitSecure score 100 / grade A (Phase 22 follow-ups: 60 secrets, all test keys, 0 vulns, 0 posture — see header note)", gsReport?.score === 100 && gsReport?.grade === "A", `got ${gsReport?.score}/${gsReport?.grade}`);
+  check("scan_repo GitSecure counts 60 secrets", gsReport?.counts?.secrets === 60, `got ${gsReport?.counts?.secrets}`);
   check("scan_repo GitSecure counts 0 vulnerabilities (Phase 14: was 73)", gsReport?.counts?.vulnerabilities === 0, `got ${gsReport?.counts?.vulnerabilities}`);
-  // Phase 14 dogfood: all 59 known-fake fixture secrets triage
+  // Phase 14 dogfood: all 60 known-fake fixture secrets triage
   // likely-test-key; the 2 formerly uncertain `api_key` fixtures
   // (test-scanner.ts:104, test-usage-phase11.ts:333) are test keys
   // now that docs/prose mentions no longer count as usage — and the
@@ -307,15 +310,15 @@ async function main() {
   const gsFull = gsReport as { secrets?: { triage?: { verdict?: string }; usage?: { deadEnd?: boolean } }[]; scoreDetail?: { secretsDeduction?: number; wouldBeScore?: number; secretsExcluded?: number; secretsHalfWeight?: number; vulnDeduction?: number; postureDeduction?: number; unpinnedDeduction?: number } } | null;
   const gsTestKeys = gsFull?.secrets?.filter((s) => s.triage?.verdict === "likely-test-key").length ?? -1;
   const gsUncertain = gsFull?.secrets?.filter((s) => s.triage?.verdict === "uncertain").length ?? -1;
-  check("scan_repo GitSecure: all 59 secrets triage likely-test-key, 0 uncertain (Phase 14)", gsFull?.secrets?.length === 59 && gsTestKeys === 59 && gsUncertain === 0, `test keys ${gsTestKeys}, uncertain ${gsUncertain} of ${gsFull?.secrets?.length ?? "?"}`);
-  check("scan_repo GitSecure: counts.testKeySecrets is 59", gsReport?.counts?.testKeySecrets === 59, `got ${gsReport?.counts?.testKeySecrets}`);
-  check("scan_repo GitSecure: scoreDetail carries the Phase 14 breakdown (secrets 0, vulns 0, posture 0, unpinned 0, wouldBe 0, excluded 59, half 0)", gsFull?.scoreDetail?.secretsDeduction === 0 && gsFull?.scoreDetail?.wouldBeScore === 0 && gsFull?.scoreDetail?.secretsExcluded === 59 && gsFull?.scoreDetail?.secretsHalfWeight === 0 && gsFull?.scoreDetail?.vulnDeduction === 0 && gsFull?.scoreDetail?.postureDeduction === 0 && gsFull?.scoreDetail?.unpinnedDeduction === 0, JSON.stringify(gsFull?.scoreDetail));
+  check("scan_repo GitSecure: all 60 secrets triage likely-test-key, 0 uncertain (Phase 14)", gsFull?.secrets?.length === 60 && gsTestKeys === 60 && gsUncertain === 0, `test keys ${gsTestKeys}, uncertain ${gsUncertain} of ${gsFull?.secrets?.length ?? "?"}`);
+  check("scan_repo GitSecure: counts.testKeySecrets is 60", gsReport?.counts?.testKeySecrets === 60, `got ${gsReport?.counts?.testKeySecrets}`);
+  check("scan_repo GitSecure: scoreDetail carries the Phase 14 breakdown (secrets 0, vulns 0, posture 0, unpinned 0, wouldBe 0, excluded 60, half 0)", gsFull?.scoreDetail?.secretsDeduction === 0 && gsFull?.scoreDetail?.wouldBeScore === 0 && gsFull?.scoreDetail?.secretsExcluded === 60 && gsFull?.scoreDetail?.secretsHalfWeight === 0 && gsFull?.scoreDetail?.vulnDeduction === 0 && gsFull?.scoreDetail?.postureDeduction === 0 && gsFull?.scoreDetail?.unpinnedDeduction === 0, JSON.stringify(gsFull?.scoreDetail));
   // Phase 11 dogfood: every secret finding in the MCP response
   // carries usage alongside triage (HEAD findings from scanHead,
   // history findings from the git-path HEAD corpus).
   check(
     "scan_repo GitSecure: every secret carries a usage annotation",
-    (gsFull?.secrets?.length ?? 0) === 59 && (gsFull?.secrets ?? []).every((s) => s.usage !== undefined && typeof s.usage.deadEnd === "boolean"),
+    (gsFull?.secrets?.length ?? 0) === 60 && (gsFull?.secrets ?? []).every((s) => s.usage !== undefined && typeof s.usage.deadEnd === "boolean"),
     `usage on ${(gsFull?.secrets ?? []).filter((s) => s.usage !== undefined).length} of ${gsFull?.secrets?.length ?? "?"} secrets`,
   );
   check("scan_repo GitSecure kind is full", gsReport?.kind === "full");
@@ -408,6 +411,7 @@ async function main() {
   const guideHtml = await getHtml.text();
   check("GET /mcp with Accept text/html returns 200 HTML", getHtml.ok && (getHtml.headers.get("content-type") ?? "").includes("text/html"), `got ${getHtml.status}`);
   check("guide page response varies on Accept (edge cache must not serve it to MCP clients)", (getHtml.headers.get("vary") ?? "").toLowerCase().includes("accept"), `vary=${getHtml.headers.get("vary")}`);
+  check("guide page response varies on Origin (edge cache must not serve the cached guide to an off-site Origin)", (getHtml.headers.get("vary") ?? "").toLowerCase().includes("origin"), `vary=${getHtml.headers.get("vary")}`);
   check("guide page names the four MCP tools", ["scan_repo", "get_report", "resume_scan", "list_checks"].every((t) => guideHtml.includes(t)), guideHtml.slice(0, 200));
   check("guide page carries the MCP config snippets", guideHtml.includes("https://git-secure.com/mcp") && guideHtml.includes("mcpServers"), "no mcpServers snippet found");
   check("guide page links the example reports", ["/Squ1zM0/GitSecure", "/Squ1zM0/TechDirect", "/torvalds/linux", "/DefinitelyTyped/DefinitelyTyped", "/actions/checkout"].every((u) => guideHtml.includes(u)));
