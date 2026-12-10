@@ -2231,3 +2231,12 @@ Freddy, 2026-11-26: "it needs to be a dynamic visual plane that the user can pin
   purchased.
 - NOTE: the push + deploy above are DONE (see Decisions at top). The MVP
   record above is historical - Phase 2 supersedes it; see "Phase 2 status".
+
+## MCP registry listings (Dec 10, 2026, Freddy: "get it listed" after a third-party note that no directories listed git-secure.com)
+
+- Official MCP Registry: LISTED LIVE, `com.git-secure/gitsecure` v1.0.0, status active, published 2026-12-10T12:25:53Z, verified via the registry API search (1 result, exact name, description, repo, remotes streamable-http https://git-secure.com/mcp). Published with the official mcp-publisher CLI v1.8.23 via the registry's HTTP domain-auth path (no account, no OAuth). Repo changes in commit 089bd518: `server.json` at the repo root plus `public/.well-known/mcp-registry-auth` carrying the domain-ownership proof string, verified live at https://git-secure.com/.well-known/mcp-registry-auth after deploy. The registry name is permanent. The domain-auth private key is stored 0600 at `~/.config/mcp-publisher/gitsecure-ed25519.priv.hex`, outside the repo, never in a file, PR, or log. Future listing updates need a new unique version string in `server.json` and a re-publish with the same key.
+- Glama: syncs published Streamable HTTP endpoints from the official registry hourly, no separate submission, no manual review. Checked ~20 minutes after publish: not yet visible. Expected within the hour; fallback is a Glama account sign-in, which needs Freddy.
+- PulseMCP: submissions paused since Sept 3, 2026, no reopening date. It will auto-ingest the official-registry listing when submissions reopen. Re-check https://www.pulsemcp.com/submit later.
+- Smithery: submission/publishing services, accounts, API, and CLI shut down Oct 31, 2026. Curated directory only, no intake route. Dead end.
+- mcpservers.org: web-form submission started Dec 10, 2026 via a browser task (form only, no sign-in, no CAPTCHA, free plan); outcome pending at the time of this push.
+- LobeHub: needs Freddy. Self-service CLI flow with two human-in-browser steps: `npx -y @lobehub/market-cli login`, then `npx -y @lobehub/market-cli github connect`, then `npx -y @lobehub/market-cli plugin submit https://github.com/Squ1zM0/GitSecure` (Node 22 or newer). Free, no human review, import async over a few minutes.
