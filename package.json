@@ -2,7 +2,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
     "diff": "9.0.0",
-    "isomorphic-git": "1.44.19",
+    "isomorphic-git": "1.45.3",
     "next": "16.4.6",
     "react": "19.3.1",
     "react-dom": "19.3.1",
