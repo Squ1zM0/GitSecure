@@ -2,6 +2,8 @@
 
 # GitSecure
 
+<a href="https://serverdex.io/server/com-git-secure-gitsecure?utm_source=badge"><img src="https://serverdex.io/brand/badge.svg" alt="GitSecure listed on Serverdex" width="123" height="40" loading="lazy"></a>
+
 **Is this repo safe?** GitSecure is the security mirror for GitHub. Take any public
 repo, swap `github.com` for `git-secure.com`, and get a plain-English security
 report - no install, no sign-up.

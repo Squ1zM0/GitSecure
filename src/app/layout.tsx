@@ -67,6 +67,11 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             Everyone gets the full report - score, counts, file names, line numbers, and redacted
             secret fragments - because the repo is public. No sign-up, no login.
           </p>
+          <p>
+            <a href="https://serverdex.io/server/com-git-secure-gitsecure?utm_source=badge">
+              <img src="https://serverdex.io/brand/badge.svg" alt="GitSecure listed on Serverdex" width={123} height={40} loading="lazy" />
+            </a>
+          </p>
         </footer>
       </body>
     </html>
