@@ -242,14 +242,14 @@ async function main() {
   );
 
   // --- 5. History endpoint validation (offline) ---------------------------
-  const badJson = await historyPOST(new Request("http://x/api/scan/history", { method: "POST", body: "nope" }));
+  const badJson = await historyPOST(new Request("https://x/api/scan/history", { method: "POST", body: "nope" }));
   check("history endpoint rejects bad JSON", badJson.status === 400);
   const missing = await historyPOST(
-    new Request("http://x/api/scan/history", { method: "POST", body: JSON.stringify({ owner: "acme", repo: "fixture" }) }),
+    new Request("https://x/api/scan/history", { method: "POST", body: JSON.stringify({ owner: "acme", repo: "fixture" }) }),
   );
   check("history endpoint requires branch and headSha", missing.status === 400);
   const badSha = await historyPOST(
-    new Request("http://x/api/scan/history", {
+    new Request("https://x/api/scan/history", {
       method: "POST",
       body: JSON.stringify({ owner: "acme", repo: "fixture", branch: "main", headSha: "xyz" }),
     }),
@@ -261,7 +261,7 @@ async function main() {
     histPage: 1, histIdx: 0, histPageShas: [], histDone: false, histStop: null, histNote: null,
   });
   const wrongStage = await historyPOST(
-    new Request("http://x/api/scan/history", {
+    new Request("https://x/api/scan/history", {
       method: "POST",
       body: JSON.stringify({ owner: "acme", repo: "fixture", cursor: headCursor }),
     }),
@@ -273,7 +273,7 @@ async function main() {
     histPage: 1, histIdx: 0, histPageShas: [], histDone: true, histStop: null, histNote: null,
   });
   const doneRes = await historyPOST(
-    new Request("http://x/api/scan/history", {
+    new Request("https://x/api/scan/history", {
       method: "POST",
       body: JSON.stringify({ owner: "acme", repo: "fixture", cursor: assembleCursor }),
     }),

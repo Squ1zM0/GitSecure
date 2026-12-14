@@ -3,7 +3,7 @@
 // is also directly testable with a stub fetch.
 //
 // Transport: the GitHub API only. api.github.com allows browser
-// calls (Access-Control-Allow-Origin: *); tarball downloads do not
+// calls (its CORS policy allows any origin); tarball downloads do not
 // (codeload is CORS-blocked for browsers), so files arrive one blob
 // request at a time under the visitor's own GitHub quota:
 // 60 requests/hour unauthenticated, 5,000 with the visitor's
