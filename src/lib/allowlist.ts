@@ -95,7 +95,7 @@
 //   re-appearing as a finding from the HEAD commit itself). Threading
 //   raw values through the history walk is a follow-up, not this build.
 
-import { createHash } from "node:crypto";
+import { sha256Hex as sha256HexCore } from "./sha256";
 import { DETECTORS, type ScannedLine } from "./secrets";
 import { redactSecret } from "./redact";
 import { ALLOWLIST_FILENAME, ALLOWLIST_MAX_NOTES, globMatch } from "./allowlist-report";
@@ -133,7 +133,7 @@ const KNOWN_RULES = new Set<string>([...DETECTORS.map((d) => d.id), "env-file"])
 /** SHA-256 hex of a string, UTF-8. The digest definition: the exact
  *  detector match, no trimming, no normalization. */
 export function sha256Hex(data: string): string {
-  return createHash("sha256").update(data, "utf8").digest("hex");
+  return sha256HexCore(data);
 }
 
 function capNotes(notes: string[]): string[] {
@@ -294,7 +294,7 @@ function validateEntry(raw: unknown, index: number, notes: string[]): AllowlistE
  *  the file was ignored. */
 export function parseAllowlist(content: string | null): ParsedAllowlist {
   if (content === null) return { present: false, entries: [], notes: [] };
-  if (Buffer.byteLength(content, "utf8") > ALLOWLIST_MAX_BYTES) {
+  if (new TextEncoder().encode(content).length > ALLOWLIST_MAX_BYTES) {
     return {
       present: true,
       entries: [],

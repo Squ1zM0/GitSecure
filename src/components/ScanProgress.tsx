@@ -40,10 +40,17 @@ import {
   clearReport,
   loadProgress,
   loadReport,
+  loadScanModePreference,
   resumedLine,
   saveProgress,
   saveReport,
+  saveScanModePreference,
+  type ScanModePreference,
 } from "@/lib/resume";
+import { getDeviceToken } from "@/lib/device-token";
+import { ScanModeBar, ScanModeChoice, TokenField } from "@/components/ScanModeChoice";
+import type { DeviceWorkerRequest, DeviceWorkerResponse } from "@/workers/device-scan.worker";
+import type { DeviceHeadResult } from "@/lib/device-scan";
 import ReportView from "@/components/ReportView";
 import RetryScanButton from "@/components/RetryScanButton";
 import type { FullReport, HeadPartial, SecretFinding } from "@/lib/types";
@@ -156,6 +163,19 @@ export default function ScanProgress({
   // retry card - there is no progress to resume from.
   const [terminalError, setTerminalError] = useState<{ kind: ScanErrorKind; resetAtMs: number | null } | null>(null);
   const [retryKey, setRetryKey] = useState(0);
+  // Phase 26: the opt-in scan-mode choice. "checking" until the
+  // stored preference is read on mount (localStorage does not exist
+  // during server rendering); null means the visitor has not chosen
+  // yet and the choice card gates the scan. A one-off server scan
+  // from the device quota fallback overrides the preference for
+  // that scan only and never rewrites it.
+  const [modePref, setModePref] = useState<"checking" | ScanModePreference | null>("checking");
+  const [modeOverride, setModeOverride] = useState<ScanModePreference | null>(null);
+  const [deviceFallback, setDeviceFallback] = useState<
+    | { kind: "quota"; filesTotal: number; requestsNeeded: number; rateRemaining: number | null; rateResetAtMs: number | null; hasToken: boolean }
+    | { kind: "too-big"; reason: "tree-truncated" | "bytes"; filesTotal: number }
+    | null
+  >(null);
   const startedRef = useRef(false);
   // Phase 16 - honest timing: when this browser session started
   // driving chunks, and how many history commits were already checked
@@ -167,8 +187,217 @@ export default function ScanProgress({
 
   useEffect(() => {
     if (startedRef.current) return;
+    const pref = loadScanModePreference(localStorage);
+    setModePref(pref);
+    const mode = modeOverride ?? pref;
+    if (mode === null) return; // choice card renders; nothing scans yet
     startedRef.current = true;
     let stopped = false;
+
+    const driveDevice = async () => {
+      // A finished report saved for the current HEAD renders at
+      // once, whichever mode produced it (the label inside says).
+      const savedReport = loadReport(sessionStorage, owner, repo);
+      const saved = loadProgress(sessionStorage, owner, repo);
+      let head: HeadPartial | null = null;
+      let cursor: string | null = null;
+      let findings: SecretFinding[] = [];
+      let scanned = 0;
+      const savedHead = saved?.mode === "device" ? (saved.head as HeadPartial) : null;
+      const savedHeadUsable =
+        savedHead !== null && typeof savedHead === "object" && typeof savedHead.headSha === "string" &&
+        Array.isArray(savedHead.secrets) && Array.isArray(savedHead.dependencies) &&
+        Array.isArray(savedHead.frameworks) && Array.isArray(savedHead.posture);
+      if (saved && savedHeadUsable) {
+        head = savedHead;
+        cursor = saved.cursor;
+        findings = dedupeFindings(saved.historyFindings as SecretFinding[]);
+        scanned = saved.historyScanned;
+        if (savedReport && savedReport.headSha === head.headSha) {
+          if (!stopped) setFinalReport(savedReport.report as FullReport);
+          return;
+        }
+        if (!stopped) {
+          setResumed(resumedLine(scanned, findings.length));
+          setSecretsFound(dedupeFindings([...head.secrets, ...findings]).length);
+          setProvisional(buildProvisionalReport(head, findings, scanned, false, "device"));
+          setProgress(progressFromSaved(head, scanned, "history"));
+          baseCommitsRef.current = scanned;
+        }
+      } else if (savedReport) {
+        try {
+          const tipRes = await fetch(`/api/scan/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/tip`, { cache: "no-store" });
+          if (tipRes.ok) {
+            const tip = (await tipRes.json()) as { headSha?: unknown };
+            if (typeof tip.headSha === "string" && tip.headSha === savedReport.headSha) {
+              if (!stopped) setFinalReport(savedReport.report as FullReport);
+              return;
+            }
+          } else if (tipRes.status === 404 || tipRes.status === 400) {
+            const data = (await tipRes.json().catch(() => null)) as { kind?: unknown } | null;
+            const kind = typeof data?.kind === "string" && (TERMINAL_ERROR_KINDS as readonly string[]).includes(data.kind)
+              ? (data.kind as ScanErrorKind)
+              : "not-found";
+            if (!stopped) setTerminalError({ kind, resetAtMs: null });
+            return;
+          }
+        } catch {
+          // Tip check failed: fall through to a fresh device scan.
+        }
+      }
+
+      const worker = new Worker(new URL("../workers/device-scan.worker.ts", import.meta.url), { type: "module" });
+      const callWorker = <T,>(request: DeviceWorkerRequest, expect: string): Promise<T> =>
+        new Promise<T>((resolve, reject) => {
+          const onMessage = (event: MessageEvent<DeviceWorkerResponse>) => {
+            const msg = event.data;
+            if (msg.type === "progress") {
+              if (!stopped) setProgress(msg.progress);
+              return;
+            }
+            worker.removeEventListener("message", onMessage);
+            if (msg.type === "error") {
+              reject(Object.assign(new Error(msg.message), { kind: msg.kind, resetAtMs: msg.resetAtMs }));
+            } else if (msg.type === expect) {
+              resolve(msg as T);
+            } else {
+              reject(new Error("Unexpected worker answer."));
+            }
+          };
+          worker.addEventListener("message", onMessage);
+          worker.postMessage(request);
+        });
+
+      try {
+        if (!head) {
+          const { result } = await callWorker<{ result: DeviceHeadResult }>(
+            { type: "head", owner, repo, token: getDeviceToken() },
+            "head-result",
+          );
+          if (stopped) return;
+          if (result.status === "quota") {
+            setDeviceFallback({
+              kind: "quota",
+              filesTotal: result.filesTotal,
+              requestsNeeded: result.requestsNeeded,
+              rateRemaining: result.rateRemaining,
+              rateResetAtMs: result.rateResetAtMs,
+              hasToken: result.hasToken,
+            });
+            return;
+          }
+          if (result.status === "too-big") {
+            setDeviceFallback({ kind: "too-big", reason: result.reason, filesTotal: result.filesTotal });
+            return;
+          }
+          head = result.head;
+          setSecretsFound(head.secrets.length);
+          setProvisional(buildProvisionalReport(head, [], 0, false, "device"));
+          setProgress((p) => ({ ...p, step: "history", filesScanned: head!.filesScanned, filesTotal: head!.filesTotal }));
+        }
+
+        // History half: server chunks, findings accumulate here and
+        // join locally. The device HEAD partial never leaves.
+        let failures = 0;
+        let historyDone: { ok: boolean; method: "clone" | "api" | "git"; note: string | null } | null = null;
+        for (;;) {
+          if (stopped) return;
+          let res: Response;
+          try {
+            res = await fetch("/api/scan/history", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              cache: "no-store",
+              body: JSON.stringify(
+                cursor
+                  ? { owner, repo, cursor }
+                  : { owner, repo, branch: head.branch, headSha: head.headSha },
+              ),
+            });
+          } catch {
+            failures++;
+            if (failures >= 3) { if (!stopped) setError({ kind: "network", message: CHUNK_ERROR_COPY.network }); return; }
+            await new Promise((r) => setTimeout(r, 2000));
+            continue;
+          }
+          if (res.status === 400 || res.status === 409) {
+            clearProgress(sessionStorage, owner, repo);
+            clearReport(sessionStorage, owner, repo);
+            window.location.reload();
+            return;
+          }
+          if (!res.ok) {
+            let kind: string | null = null;
+            let resetAtMs: number | null = null;
+            try {
+              const data = (await res.json()) as { kind?: unknown; resetAtMs?: unknown };
+              if (typeof data.kind === "string") kind = data.kind;
+              if (typeof data.resetAtMs === "number") resetAtMs = data.resetAtMs;
+            } catch { /* generic path below */ }
+            if (res.status === 429) {
+              if (!stopped) setError({ kind: "rate-limit", message: rateLimitPausedBody(resetAtMs) });
+              return;
+            }
+            if (kind !== null && (TERMINAL_ERROR_KINDS as readonly string[]).includes(kind) && scanned === 0 && findings.length === 0) {
+              if (!stopped) setTerminalError({ kind: kind as ScanErrorKind, resetAtMs });
+              return;
+            }
+            failures++;
+            if (failures >= 3) { if (!stopped) setError({ kind: "other", message: CHUNK_ERROR_COPY.other }); return; }
+            await new Promise((r) => setTimeout(r, 2000));
+            continue;
+          }
+          failures = 0;
+          const data = (await res.json()) as {
+            status: "partial" | "history-done";
+            cursor: string;
+            chunkFindings: SecretFinding[];
+            historyScanned: number;
+            historyComplete: boolean;
+            historyMethod: "clone" | "api" | "git";
+            historyOk: boolean;
+            note: string | null;
+            progress: ScanProgressType | null;
+          };
+          if (stopped) return;
+          cursor = data.cursor;
+          findings = dedupeFindings([...findings, ...data.chunkFindings]);
+          scanned = data.historyScanned;
+          if (data.progress) setProgress(data.progress);
+          setSecretsFound(dedupeFindings([...head.secrets, ...findings]).length);
+          setProvisional(buildProvisionalReport(head, findings, scanned, data.historyComplete, "device"));
+          saveProgress(sessionStorage, owner, repo, { cursor, head, historyFindings: findings, historyScanned: scanned, mode: "device" });
+          if (data.status === "history-done") {
+            historyDone = { ok: data.historyOk, method: data.historyMethod, note: data.note };
+            break;
+          }
+        }
+
+        const { report } = await callWorker<{ report: FullReport }>(
+          {
+            type: "assemble",
+            head,
+            history: { findings, commitsScanned: scanned, ok: historyDone.ok, method: historyDone.method, note: historyDone.note },
+          },
+          "report",
+        );
+        if (stopped) return;
+        saveReport(sessionStorage, owner, repo, report, report.commit);
+        clearProgress(sessionStorage, owner, repo);
+        setFinalReport(report);
+      } catch (err) {
+        if (stopped) return;
+        const kind = (err as { kind?: unknown }).kind;
+        const resetAtMs = (err as { resetAtMs?: unknown }).resetAtMs;
+        if (typeof kind === "string" && (TERMINAL_ERROR_KINDS as readonly string[]).includes(kind)) {
+          setTerminalError({ kind: kind as ScanErrorKind, resetAtMs: typeof resetAtMs === "number" ? resetAtMs : null });
+        } else {
+          setError({ kind: "other", message: err instanceof Error ? err.message : CHUNK_ERROR_COPY.other });
+        }
+      } finally {
+        worker.terminate();
+      }
+    };
 
     const drive = async () => {
       // The shell carries no cursor any more (Phase 16: the page
@@ -184,7 +413,8 @@ export default function ScanProgress({
       let head: HeadPartial | null = initialHead;
       let findings: SecretFinding[] = dedupeFindings(initialFindings);
       let scanned = initialScanned;
-      const saved = loadProgress(sessionStorage, owner, repo);
+      const savedRaw = loadProgress(sessionStorage, owner, repo);
+      const saved = savedRaw && savedRaw.mode !== "device" ? savedRaw : null;
       if (saved) {
         const savedHead = saved.head as HeadPartial;
         // A saved head is trusted only with its full shape: the chunk
@@ -387,18 +617,116 @@ export default function ScanProgress({
         if (head) {
           setProvisional(buildProvisionalReport(head, findings, scanned, data.partial.historyComplete));
         }
-        saveProgress(sessionStorage, owner, repo, { cursor, head, historyFindings: findings, historyScanned: scanned });
+        saveProgress(sessionStorage, owner, repo, { cursor, head, historyFindings: findings, historyScanned: scanned, mode: "server" });
       }
     };
-    void drive();
+    if (mode === "device") void driveDevice();
+    else void drive();
     return () => {
       stopped = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [retryKey]);
 
+  if (modePref === null && !finalReport) {
+    return (
+      <ScanModeChoice
+        owner={owner}
+        repo={repo}
+        onChoose={(mode) => {
+          saveScanModePreference(localStorage, mode);
+          setModePref(mode);
+          startedRef.current = false;
+          setRetryKey((k) => k + 1);
+        }}
+      />
+    );
+  }
+
+  if (deviceFallback) {
+    const resetLine = deviceFallback.kind === "quota" && deviceFallback.rateResetAtMs
+      ? ` Your GitHub quota resets around ${new Date(deviceFallback.rateResetAtMs).toLocaleTimeString()}.`
+      : "";
+    return (
+      <div>
+        <p className="back-link"><a href="/">← Scan another repo</a></p>
+        <h1>Scanning {owner}/{repo} on your device</h1>
+        <div className="card" role="alert">
+          {deviceFallback.kind === "quota" ? (
+            <p>
+              This repo has {formatCount(deviceFallback.filesTotal)} files to check, which needs about{" "}
+              {formatCount(deviceFallback.requestsNeeded)} GitHub requests from your connection.
+              {deviceFallback.rateRemaining !== null
+                ? ` GitHub says ${formatCount(deviceFallback.rateRemaining)} requests are left in your current hour.`
+                : ""}
+              {resetLine} Nothing was scanned yet, and we will not show a partial report as if it were complete.
+            </p>
+          ) : (
+            <p>
+              This repo is too large for an on-device scan
+              {deviceFallback.reason === "tree-truncated"
+                ? " (GitHub's file listing for it is truncated, so your device cannot see every file)"
+                : " (its files are too much for a browser tab to hold safely)"}
+              . Nothing was scanned yet.
+            </p>
+          )}
+          {deviceFallback.kind === "quota" && !deviceFallback.hasToken ? (
+            <>
+              <p>Add a token to raise your GitHub quota, then retry on your device:</p>
+              <TokenField />
+            </>
+          ) : null}
+          <p>
+            {deviceFallback.kind === "quota" ? (
+              <button
+                type="button"
+                className="button-link"
+                onClick={() => {
+                  setDeviceFallback(null);
+                  startedRef.current = false;
+                  setRetryKey((k) => k + 1);
+                }}
+              >
+                Retry on my device
+              </button>
+            ) : null}{" "}
+            <button
+              type="button"
+              className="button-link"
+              onClick={() => {
+                setDeviceFallback(null);
+                setModeOverride("server");
+                startedRef.current = false;
+                setRetryKey((k) => k + 1);
+              }}
+            >
+              Scan on our server instead
+            </button>{" "}
+            <a className="button-link" href="/">Scan another repo</a>
+          </p>
+          <p className="muted small">
+            Scanning on our server here is for this scan only. Your saved choice stays on-device.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   if (finalReport) {
-    return <ReportView report={finalReport} />;
+    const barMode: ScanModePreference =
+      modePref === "device" || modePref === "server" ? modePref : finalReport.scanMode === "device" ? "device" : "server";
+    return (
+      <div>
+        <ReportView report={finalReport} />
+        <ScanModeBar
+          mode={barMode}
+          onChange={(mode) => {
+            saveScanModePreference(localStorage, mode);
+            setModePref(mode);
+          }}
+        />
+      </div>
+    );
   }
 
   if (terminalError) {

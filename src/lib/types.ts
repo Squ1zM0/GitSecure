@@ -285,4 +285,11 @@ export interface FullReport {
    *  on a freshly scanned report. The stored copy never carries
    *  this flag - the driver sets it on the copy it serves. */
   cached?: boolean;
+  /** Phase 26: which side produced this report. "device" = the
+   *  opt-in browser scan (HEAD scanned on the visitor's device,
+   *  history scanned by the server, joined on the device). Absent
+   *  means a server scan, which is every report before this phase
+   *  and the default path still. Driver-set, like `cached`; a
+   *  device report is never written to the finished-report cache. */
+  scanMode?: "device" | "server";
 }

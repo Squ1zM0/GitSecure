@@ -1,8 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import McpSection from "@/components/McpSection";
+import { clearScanModePreference, loadScanModePreference, type ScanModePreference } from "@/lib/resume";
 
 const NAME_RE = /^[A-Za-z0-9_.-]+$/;
 
@@ -39,6 +40,13 @@ export default function Home() {
   const [value, setValue] = useState("Squ1zM0/GitSecure");
   const [error, setError] = useState("");
   const [scanning, setScanning] = useState(false);
+  // Phase 26: reflect the saved scan-mode choice. Null until read
+  // on mount (localStorage is browser-only); null after reading
+  // means no choice yet, and the report page asks before scanning.
+  const [modePref, setModePref] = useState<ScanModePreference | null>(null);
+  useEffect(() => {
+    setModePref(loadScanModePreference(localStorage));
+  }, []);
 
   function go(e: React.FormEvent) {
     e.preventDefault();
@@ -74,6 +82,21 @@ export default function Home() {
           <button type="submit" disabled={scanning}>{scanning ? "Scanning…" : "Scan repo"}</button>
         </form>
         {error && <p className="form-error" role="alert">{error}</p>}
+        <p className="small muted">
+          {modePref === "device" ? (
+            <>Scans run <b>on your device</b> (your choice). History is still checked by our server.{" "}
+            <button type="button" className="secondary" onClick={() => { clearScanModePreference(localStorage); setModePref(null); }}>
+              Choose again
+            </button></>
+          ) : modePref === "server" ? (
+            <>Scans run <b>on our server</b> (your choice).{" "}
+            <button type="button" className="secondary" onClick={() => { clearScanModePreference(localStorage); setModePref(null); }}>
+              Choose again
+            </button></>
+          ) : (
+            <>First scan? You will choose where it runs: on our server, or on your device with the same checks.</>
+          )}
+        </p>
         {scanning && !error && (
           <p className="scan-status" role="status">
             <span className="spinner" aria-hidden="true" />

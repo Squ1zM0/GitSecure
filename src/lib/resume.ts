@@ -25,6 +25,45 @@ export interface SavedProgress {
   historyFindings: unknown[];
   historyScanned: number;
   savedAt: string;
+  /** Phase 26: which side was driving this scan. Absent on progress
+   *  saved before the device scan existed; that reads as "server",
+   *  the only mode there was. A device scan resumes its history
+   *  stage from the same shape (device HEAD partial + history
+   *  cursor), never through the server chunk driver. */
+  mode?: "device" | "server";
+}
+
+/** Phase 26: the visitor's scan-mode choice, remembered in
+ *  localStorage (the one localStorage key this app keeps). Absent
+ *  means they have not chosen yet and the choice card shows before
+ *  the first scan. The token is never stored anywhere; see
+ *  device-token.ts. */
+export type ScanModePreference = "device" | "server";
+export const SCAN_MODE_KEY = "gitsecure:scan-mode";
+
+export function loadScanModePreference(storage: ProgressStorage): ScanModePreference | null {
+  try {
+    const raw = storage.getItem(SCAN_MODE_KEY);
+    return raw === "device" || raw === "server" ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveScanModePreference(storage: ProgressStorage, mode: ScanModePreference): void {
+  try {
+    storage.setItem(SCAN_MODE_KEY, mode);
+  } catch {
+    // Storage unavailable: the choice applies to this visit only.
+  }
+}
+
+export function clearScanModePreference(storage: ProgressStorage): void {
+  try {
+    storage.removeItem(SCAN_MODE_KEY);
+  } catch {
+    // Best-effort.
+  }
 }
 
 export interface SavedReport {
@@ -82,6 +121,7 @@ export function loadProgress(storage: ProgressStorage, owner: string, repo: stri
       historyFindings: parsed.historyFindings,
       historyScanned: parsed.historyScanned,
       savedAt: typeof parsed.savedAt === "string" ? parsed.savedAt : "",
+      mode: parsed.mode === "device" ? "device" : "server",
     };
   } catch {
     return null;

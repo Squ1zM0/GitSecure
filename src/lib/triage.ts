@@ -54,7 +54,7 @@
 // (+2 points toward likely-test-key). Usage feeds the verdict (Phase 11);
 // the verdict feeds the score (Phase 12).
 
-import { createHash } from "node:crypto";
+import { sha256Hex } from "./sha256";
 import { DETECTORS } from "./secrets";
 import { redactSecret } from "./redact";
 import type { SecretFinding, SecretTriage, SecretUsage, Severity, TriageVerdict } from "./types";
@@ -98,9 +98,6 @@ export const KNOWN_EXAMPLE_VALUE_HASHES: { sha256: string; name: string }[] = [
   },
 ];
 
-function sha256Hex(data: string | Buffer): string {
-  return createHash("sha256").update(data).digest("hex");
-}
 
 // ---------------------------------------------------------------------------
 // Layer 1 - static context signals
@@ -223,7 +220,7 @@ const PROD_FILENAME_TOKENS = new Set(["prod", "production", "live"]);
 // no crypto signals, and the other layers decide.
 // ---------------------------------------------------------------------------
 
-function readLength(buf: Buffer, i: number): { length: number; next: number } {
+function readLength(buf: Uint8Array, i: number): { length: number; next: number } {
   let len = buf[i];
   i++;
   if (len & 0x80) {
@@ -234,7 +231,7 @@ function readLength(buf: Buffer, i: number): { length: number; next: number } {
   return { length: len, next: i };
 }
 
-function readTlv(buf: Buffer, i: number): { tag: number; value: Buffer; next: number } | null {
+function readTlv(buf: Uint8Array, i: number): { tag: number; value: Uint8Array; next: number } | null {
   if (i >= buf.length) return null;
   const tag = buf[i];
   const { length, next } = readLength(buf, i + 1);
@@ -242,8 +239,8 @@ function readTlv(buf: Buffer, i: number): { tag: number; value: Buffer; next: nu
   return { tag, value: buf.subarray(next, next + length), next: next + length };
 }
 
-function readChildren(buf: Buffer): Buffer[] {
-  const out: Buffer[] = [];
+function readChildren(buf: Uint8Array): Uint8Array[] {
+  const out: Uint8Array[] = [];
   let i = 0;
   while (i < buf.length) {
     const tlv = readTlv(buf, i);
@@ -255,7 +252,7 @@ function readChildren(buf: Buffer): Buffer[] {
 }
 
 /** Parse an OID's dotted form from its DER value bytes. */
-function parseOid(value: Buffer): string {
+function parseOid(value: Uint8Array): string {
   if (value.length === 0) return "";
   const parts: number[] = [Math.floor(value[0] / 40), value[0] % 40];
   let cur = 0;
@@ -293,7 +290,7 @@ export interface ParsedKey {
   identity: string | null;
 }
 
-function parseRsaPublicKeyDer(der: Buffer): { bits: number; identity: string } | null {
+function parseRsaPublicKeyDer(der: Uint8Array): { bits: number; identity: string } | null {
   const top = readTlv(der, 0);
   if (!top || top.tag !== 0x30) return null;
   const first = readTlv(top.value, 0);
@@ -305,7 +302,7 @@ function parseRsaPublicKeyDer(der: Buffer): { bits: number; identity: string } |
 }
 
 /** Parse an SPKI (SubjectPublicKeyInfo) DER: SEQ { SEQ algId, BIT STRING }. */
-function parseSpkiDer(der: Buffer): ParsedKey | null {
+function parseSpkiDer(der: Uint8Array): ParsedKey | null {
   const top = readTlv(der, 0);
   if (!top || top.tag !== 0x30) return null;
   const alg = readTlv(top.value, 0);
@@ -332,7 +329,7 @@ function parseSpkiDer(der: Buffer): ParsedKey | null {
 }
 
 /** Parse a private-key DER (PKCS#1 RSA, PKCS#8, or SEC1 EC). */
-function parsePrivateKeyDer(der: Buffer): ParsedKey | null {
+function parsePrivateKeyDer(der: Uint8Array): ParsedKey | null {
   const fingerprint = sha256Hex(der);
   const top = readTlv(der, 0);
   if (!top || top.tag !== 0x30) return null;
@@ -365,7 +362,7 @@ function parsePrivateKeyDer(der: Buffer): ParsedKey | null {
 /** Parse a SEC1 EC private key DER: SEQ { INT version, OCTET STRING
  *  private, [0] curve OID, [1] BIT STRING public }. Only reached for
  *  "BEGIN EC PRIVATE KEY" blocks, which PKCS#8 does not cover. */
-function parseEcPrivateKeyDer(der: Buffer): ParsedKey | null {
+function parseEcPrivateKeyDer(der: Uint8Array): ParsedKey | null {
   const fingerprint = sha256Hex(der);
   const top = readTlv(der, 0);
   if (!top || top.tag !== 0x30) return null;
@@ -398,7 +395,7 @@ export function extractPemBlock(
   content: string,
   lineNo?: number,
   kinds: string[] = ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY", "PGP PRIVATE KEY"],
-): { der: Buffer; label: string } | null {
+): { der: Uint8Array; label: string } | null {
   const lines = content.split("\n");
   // The line number is the file line (HEAD) - but for history diffs
   // the content is only the added lines, so the number can point past
@@ -418,13 +415,22 @@ export function extractPemBlock(
         b64.push(lines[j].trim());
       }
       try {
-        return { der: Buffer.from(b64.join(""), "base64"), label: m[1] };
+        return { der: base64ToBytes(b64.join("")), label: m[1] };
       } catch {
         return null;
       }
     }
   }
   return null;
+}
+
+/** Base64 to bytes without Buffer (Phase 26: this module runs in
+ *  the visitor's browser too). atob exists in browsers and Node. */
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
 
 /** Parse the private key in `content` (a whole file, or the added
@@ -460,9 +466,9 @@ export function collectPublicKeyIdentities(content: string): Set<string> {
       if (lines[j].includes("-----END ")) break;
       b64.push(lines[j].trim());
     }
-    let der: Buffer;
+    let der: Uint8Array;
     try {
-      der = Buffer.from(b64.join(""), "base64");
+      der = base64ToBytes(b64.join(""));
     } catch {
       continue;
     }
@@ -566,7 +572,7 @@ export interface TriageResult {
   keyIdentity: string | null;
 }
 
-/** Triage one finding. Pure except for the crypto hash (node:crypto,
+/** Triage one finding. Pure except for the crypto hash (sha256.ts,
  *  no I/O). Every input finding gets an output annotation - triage
  *  never drops a finding. */
 export function triageFinding(finding: SecretFinding, ctx: TriageContext = {}): TriageResult {

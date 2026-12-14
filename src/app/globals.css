@@ -551,3 +551,20 @@ body.map-fs-lock { overflow: hidden; }
   }
   .spinner { border-top-color: var(--line); }
 }
+
+/* Phase 26: opt-in device scan choice, token field, mode bar, share. */
+.mode-options { display: grid; gap: 10px; margin: var(--space-4) 0; }
+.mode-option {
+  display: flex; gap: 10px; align-items: flex-start;
+  border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 12px 14px; cursor: pointer; min-height: 44px;
+}
+.mode-option.picked { border-color: var(--accent); background: var(--accent-soft); }
+.mode-option input { margin-top: 4px; width: 18px; height: 18px; flex: none; }
+.mode-option-detail { display: block; margin-top: 4px; color: var(--muted); font-size: 0.92em; }
+.token-field { border-top: 1px solid var(--line); margin-top: var(--space-4); padding-top: var(--space-3); }
+.token-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.token-row input { flex: 1 1 260px; min-height: 44px; }
+.mode-bar { margin-top: var(--space-4); }
+.hero-actions { display: grid; gap: 8px; justify-items: end; }
+.share-notice { max-width: 320px; text-align: left; }

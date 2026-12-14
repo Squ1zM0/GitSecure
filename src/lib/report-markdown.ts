@@ -110,6 +110,7 @@ export function buildReportMarkdown(report: FullReport, opts?: { paused?: boolea
     `- Branch: ${report.branch}`,
     `- Commit: ${report.commit}`,
     `- Scanned: ${report.scannedAt}`,
+    `- Scan mode: ${report.scanMode === "device" ? "current files scanned on the visitor's device, history checked by the server" : "scanned on the server"}`,
     `- Files scanned: ${report.counts.filesScanned}`,
     `- History commits scanned: ${report.counts.historyCommitsScanned} (${report.historyDepth})`,
     ``,

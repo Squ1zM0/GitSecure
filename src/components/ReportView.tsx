@@ -15,6 +15,7 @@
 // presented as finished.
 "use client";
 
+import { useState } from "react";
 import { gradeBand, gradeWord } from "@/lib/score";
 import ScoreDial, { adjustedExplainScore, adjustedVerdict, ScoreExplanation, type ScoreDetail } from "@/components/ScoreDial";
 import RollAllButton from "@/components/RollAllButton";
@@ -53,7 +54,10 @@ function ScoreCard({ report, paused }: { report: FullReport; paused?: boolean })
         {/* "Roll all into report" (Freddy, 2026-11-26): the empty
           space at the top right of the hero card, next to the dial -
           one button that downloads the whole scan as Markdown. */}
-        <RollAllButton report={report} paused={paused} />
+        <div className="hero-actions">
+          <RollAllButton report={report} paused={paused} />
+          <ShareButton report={report} />
+        </div>
       </div>
       <p className="score-explain">
         {adjustedExplainScore(report.score, report.grade, detail, counts)}
@@ -77,7 +81,54 @@ function ScoreCard({ report, paused }: { report: FullReport; paused?: boolean })
       </div>
       <p className="small scan-meta">
         Scanned {new Date(report.scannedAt).toLocaleString()} · History checked: {report.counts.historyCommitsScanned} commit{report.counts.historyCommitsScanned === 1 ? "" : "s"}, newest first.
+        {" "}· {report.scanMode === "device"
+          ? "Current files scanned on your device; history checked by our server."
+          : "Scanned on our server."}
       </p>
+    </div>
+  );
+}
+
+/** Phase 26 share: copies the report link. A device report lives
+ *  only on this device, so sharing explains first that whoever
+ *  opens the link gets a fresh scan on our server (the canonical
+ *  report), and only copies after that notice is confirmed. */
+function ShareButton({ report }: { report: FullReport }) {
+  const [state, setState] = useState<"idle" | "notice" | "copied" | "failed">("idle");
+  const copy = async () => {
+    const url = `${window.location.origin}/${report.owner}/${report.repo}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setState("copied");
+    } catch {
+      setState("failed");
+    }
+  };
+  if (state === "notice") {
+    return (
+      <div className="share-notice">
+        <p className="small">
+          This report was made on your device and stays here. Whoever opens the link gets a fresh
+          scan on our server instead, which becomes the shared report.
+        </p>
+        <button type="button" className="secondary" onClick={() => void copy()}>
+          Copy link anyway
+        </button>{" "}
+        <button type="button" className="secondary" onClick={() => setState("idle")}>
+          Cancel
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="share-button">
+      <button
+        type="button"
+        className="secondary"
+        onClick={() => (report.scanMode === "device" ? setState("notice") : void copy())}
+      >
+        {state === "copied" ? "Link copied" : state === "failed" ? "Copy failed" : "Share report"}
+      </button>
     </div>
   );
 }
@@ -214,9 +265,16 @@ export default function ReportView({ report, paused }: { report: FullReport; pau
             <li key={l}>{l}</li>
           ))}
         </ul>
-        <p className="small">
-          API: <a href={`/api/scan/${report.owner}/${report.repo}`}>full JSON report for this repo</a> - same detail as this page, no sign-in.
-        </p>
+        {report.scanMode === "device" ? (
+          <p className="small">
+            API: the <a href={`/api/scan/${report.owner}/${report.repo}`}>full JSON report</a> runs a
+            fresh scan on our server. This on-device report itself was never sent to our server.
+          </p>
+        ) : (
+          <p className="small">
+            API: <a href={`/api/scan/${report.owner}/${report.repo}`}>full JSON report for this repo</a> - same detail as this page, no sign-in.
+          </p>
+        )}
       </div>
 
       <McpSection compact />

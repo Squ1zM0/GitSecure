@@ -28,6 +28,7 @@ export function buildProvisionalReport(
   historyFindings: SecretFinding[],
   historyScanned: number,
   historyComplete: boolean,
+  scanMode?: "device" | "server",
 ): FullReport {
   const mergedSecrets = dedupe([...head.secrets, ...historyFindings]);
   // Phase 22b allowlist (provisional): HEAD findings were already
@@ -131,5 +132,6 @@ export function buildProvisionalReport(
     posture: head.posture,
     allowlist: allowlistReport,
     provisional: true,
+    ...(scanMode ? { scanMode } : {}),
   };
 }
