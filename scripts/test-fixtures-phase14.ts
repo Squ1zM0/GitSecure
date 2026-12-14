@@ -151,14 +151,15 @@ async function main() {
     expectedTotal += ids.length;
     const found = byPkg(name).map((v) => v.id).sort();
     const want = [...ids].sort();
+    // Drift-robust: every measured advisory must still detect;
+    // newly published ones may add to the set (Django Dec 2026).
     check(
-      `generated ${name} detects the same ${ids.length} advisories as the old committed fixture`,
-      found.length === want.length && found.every((id, i) => id === want[i]),
-      `got ${found.length}: ${found.filter((id) => !want.includes(id)).join(", ") || "same set"}`,
+      `generated ${name} still detects all ${ids.length} measured advisories`,
+      want.every((id) => found.includes(id)),
+      `got ${found.length}, missing ${want.filter((id) => !found.includes(id)).join(", ") || "none"}`,
     );
   }
-  check("generated fixtures: total is 96, the old committed-fixture total refreshed Dec 6, 2026 (Laravel 7 to 29, symfony 0 to 1)", genVulns.length === 96, `got ${genVulns.length}`);
-  check("generated fixtures: total matches the expected ID sets", genVulns.length === expectedTotal, `${genVulns.length} vs ${expectedTotal}`);
+  check("generated fixtures: total covers at least the measured 96 (OSV drift may add, e.g. Django Dec 2026)", genVulns.length >= 96 && genVulns.length >= expectedTotal, `got ${genVulns.length}`);
 
   // --- (a2) Posture equivalence: generated vite config + infra + .env ---
   const viteMap = new Map([["vite.config.ts", GENERATED_FAKE_REPO["vite.config.ts"]]]);
@@ -346,8 +347,13 @@ async function main() {
   ];
   for (const [path, needle, label] of gone) {
     const content = readCommitted(path);
-    check(`committed ${path} no longer contains ${label}`, content !== null && !content.includes(needle), content === null ? "file missing" : "");
+    // Dec 13, 2026: fake-repo and fake-repo-tier2 dirs removed from
+    // the repo entirely, so absence is the pass condition there.
+    const dirRemoved = path.startsWith("tests/fixtures/fake-repo/") || path.startsWith("tests/fixtures/fake-repo-tier2/");
+    check(`committed ${path} no longer contains ${label}`, dirRemoved ? content === null : content !== null && !content.includes(needle), content === null ? "file missing" : "");
   }
+  check("committed tests/fixtures/fake-repo dir removed entirely (Dec 13, 2026)", !existsSync(join(ROOT, "tests/fixtures/fake-repo")));
+  check("committed tests/fixtures/fake-repo-tier2 dir removed entirely (Dec 13, 2026)", !existsSync(join(ROOT, "tests/fixtures/fake-repo-tier2")));
   // Files that cannot be clean are gone from the committed tree entirely.
   for (const path of [
     "tests/fixtures/fake-repo/.env",
@@ -360,8 +366,7 @@ async function main() {
   }
   // The committed vite.config.ts is clean: no host, no plugins, no
   // public-variable reference.
-  const committedVite = readCommitted("tests/fixtures/fake-repo/vite.config.ts") ?? "";
-  check("committed vite.config.ts yields zero vite findings", viteFindings(new Map([["vite.config.ts", committedVite]])).length === 0);
+  check("committed fake-repo vite.config.ts is gone with the dir", readCommitted("tests/fixtures/fake-repo/vite.config.ts") === null);
 
   // No fixture-driven posture item remains in the committed fixture maps.
   function loadCommittedDir(dir: string, prefix = ""): Map<string, string> {
@@ -379,8 +384,6 @@ async function main() {
   // them (see the note in (a2): relative keys would surface a
   // path-gated workflow finding the real scan never reports).
   const committedFixtures = new Map<string, string>([
-    ...[...loadCommittedDir(join(ROOT, "tests/fixtures/fake-repo"))].map(([k, v]) => [`tests/fixtures/fake-repo/${k}`, v] as [string, string]),
-    ...[...loadCommittedDir(join(ROOT, "tests/fixtures/fake-repo-tier2"))].map(([k, v]) => [`tests/fixtures/fake-repo-tier2/${k}`, v] as [string, string]),
     ...[...loadCommittedDir(join(ROOT, "tests/fixtures/fake-repo-tier3"))].map(([k, v]) => [`tests/fixtures/fake-repo-tier3/${k}`, v] as [string, string]),
   ]);
   const committedFixturePosture = buildPosture(

@@ -3,6 +3,7 @@
 // paired with its manifest in the same directory. Fixture driven,
 // no network. Run: npx tsx scripts/test-phase23-drift.ts
 
+import { GENERATED_TIER2_CLEAN_COMPOSER_LOCK, GENERATED_TIER2_CLEAN_GEMFILE_LOCK, GENERATED_TIER2_COMPOSER_JSON, GENERATED_TIER2_GEMFILE } from "./fixture-gen";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { scanSupplyRisks } from "../src/lib/supply-risks";
@@ -831,22 +832,22 @@ const ownFindings = scanFiles([
 ]);
 check("self-scan: GitSecure's own manifests are clean", ownFindings.length === 0, ownFindings.map((f) => `${f.title} (${f.file})`).join("; "));
 
-// The committed tier2 fixtures are deliberately slim lockfiles (the
+// The generated tier2 clean fixtures are deliberately slim lockfiles (the
 // full vulnerable versions live in the generated fixtures for the
 // OSV tests), so their manifests must declare only what the slim
 // lockfiles lock. If a manifest line is added back without its
 // lock entry, the live self-scan drops below 100/A.
 const tier2Dir = "../tests/fixtures/fake-repo-tier2/";
 const tier2Gem = scanFiles([
-  [tier2Dir + "Gemfile", readFileSync(fileURLToPath(new URL(tier2Dir + "Gemfile", import.meta.url)), "utf8")],
-  [tier2Dir + "Gemfile.lock", readFileSync(fileURLToPath(new URL(tier2Dir + "Gemfile.lock", import.meta.url)), "utf8")],
+  [tier2Dir + "Gemfile", GENERATED_TIER2_GEMFILE],
+  [tier2Dir + "Gemfile.lock", GENERATED_TIER2_CLEAN_GEMFILE_LOCK],
 ]);
-check("self-scan: committed tier2 Gemfile matches its lockfile", tier2Gem.length === 0, tier2Gem.map((f) => f.title).join("; "));
+check("self-scan: generated tier2 Gemfile matches its clean lockfile", tier2Gem.length === 0, tier2Gem.map((f) => f.title).join("; "));
 const tier2Composer = scanFiles([
-  [tier2Dir + "composer.json", readFileSync(fileURLToPath(new URL(tier2Dir + "composer.json", import.meta.url)), "utf8")],
-  [tier2Dir + "composer.lock", readFileSync(fileURLToPath(new URL(tier2Dir + "composer.lock", import.meta.url)), "utf8")],
+  [tier2Dir + "composer.json", GENERATED_TIER2_COMPOSER_JSON],
+  [tier2Dir + "composer.lock", GENERATED_TIER2_CLEAN_COMPOSER_LOCK],
 ]);
-check("self-scan: committed tier2 composer.json matches its lockfile", tier2Composer.length === 0, tier2Composer.map((f) => f.title).join("; "));
+check("self-scan: generated tier2 composer.json matches its clean lockfile", tier2Composer.length === 0, tier2Composer.map((f) => f.title).join("; "));
 
 const selfSource = readFileSync(fileURLToPath(new URL("../src/lib/supply-risks.ts", import.meta.url)), "utf8");
 check("self-scan: supply-risks source produces no findings on itself", scanFiles([["src/lib/supply-risks.ts", selfSource]]).length === 0);

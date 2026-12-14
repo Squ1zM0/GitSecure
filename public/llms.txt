@@ -119,10 +119,10 @@ It checks four things:
 - `Squ1zM0/TechDirect` scores 83/B with 2,802 files scanned.
 - `DefinitelyTyped/DefinitelyTyped` scores 0/F with 403 secrets listed,
   61,814 files, 9,401 dependencies.
-- Scanning GitSecure's own repo (`Squ1zM0/GitSecure`) returns 100/A
-  (verified live 2026-11-26): 37 secret findings, all likely test keys
-  (fixtures that deliberately bait the detectors), 0 vulnerabilities,
-  0 posture issues. No real secret is in the repo.
+- Scanning GitSecure's own repo (`Squ1zM0/GitSecure`) returns 100/A:
+  57 secret findings, all likely test keys (27 in the current files,
+  30 history-only; fixtures that deliberately bait the detectors),
+  0 vulnerabilities, 0 posture issues. No real secret is in the repo.
 
 ## Optional
 

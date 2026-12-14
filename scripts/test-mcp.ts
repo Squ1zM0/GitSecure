@@ -19,7 +19,7 @@
 //      Phase 22: 66, not 73 - two genuine new findings (low
 //      no-precommit-secret-scan, medium workflow-missing-permissions
 //      in network-validation.yml, both verified by hand).
-//   5. tools/call scan_repo Squ1zM0/GitSecure returns 100/A with 59 secrets
+//   5. tools/call scan_repo Squ1zM0/GitSecure returns 100/A with 57 secrets
 //      counted — and the response DOES carry the full detail (file names,
 //      line numbers, redacted fragments) while containing NO full fake
 //      secret anywhere (redaction rule, proved on a repo WITH findings).
@@ -296,10 +296,14 @@ async function main() {
   // and the rest) firing on fake-secret assignments in test and fixture
   // files only, HEAD 29 plus history 30 over 87 commits.
   // All 59 triage likely-test-key, so the score stays 100/A.
-  check("scan_repo GitSecure score 100 / grade A (Phase 22 follow-ups: 59 secrets, all test keys, 0 vulns, 0 posture — see header note)", gsReport?.score === 100 && gsReport?.grade === "A", `got ${gsReport?.score}/${gsReport?.grade}`);
-  check("scan_repo GitSecure counts 59 secrets", gsReport?.counts?.secrets === 59, `got ${gsReport?.counts?.secrets}`);
+  // Dec 13, 2026: fake-repo and fake-repo-tier2 fixture dirs removed
+  // from the repo (OSV drift flagged the committed Django pin);
+  // config.js carried 2 HEAD findings, so 57 total: HEAD 27 plus
+  // history 30. Fixtures are generated at test time now.
+  check("scan_repo GitSecure score 100 / grade A (Phase 22 follow-ups: 57 secrets, all test keys, 0 vulns, 0 posture — see header note)", gsReport?.score === 100 && gsReport?.grade === "A", `got ${gsReport?.score}/${gsReport?.grade}`);
+  check("scan_repo GitSecure counts 57 secrets", gsReport?.counts?.secrets === 57, `got ${gsReport?.counts?.secrets}`);
   check("scan_repo GitSecure counts 0 vulnerabilities (Phase 14: was 73)", gsReport?.counts?.vulnerabilities === 0, `got ${gsReport?.counts?.vulnerabilities}`);
-  // Phase 14 dogfood: all 59 known-fake fixture secrets triage
+  // Phase 14 dogfood: all 57 known-fake fixture secrets triage
   // likely-test-key; the 2 formerly uncertain `api_key` fixtures
   // (test-scanner.ts:104, test-usage-phase11.ts:333) are test keys
   // now that docs/prose mentions no longer count as usage — and the
@@ -307,15 +311,15 @@ async function main() {
   const gsFull = gsReport as { secrets?: { triage?: { verdict?: string }; usage?: { deadEnd?: boolean } }[]; scoreDetail?: { secretsDeduction?: number; wouldBeScore?: number; secretsExcluded?: number; secretsHalfWeight?: number; vulnDeduction?: number; postureDeduction?: number; unpinnedDeduction?: number } } | null;
   const gsTestKeys = gsFull?.secrets?.filter((s) => s.triage?.verdict === "likely-test-key").length ?? -1;
   const gsUncertain = gsFull?.secrets?.filter((s) => s.triage?.verdict === "uncertain").length ?? -1;
-  check("scan_repo GitSecure: all 59 secrets triage likely-test-key, 0 uncertain (Phase 14)", gsFull?.secrets?.length === 59 && gsTestKeys === 59 && gsUncertain === 0, `test keys ${gsTestKeys}, uncertain ${gsUncertain} of ${gsFull?.secrets?.length ?? "?"}`);
-  check("scan_repo GitSecure: counts.testKeySecrets is 59", gsReport?.counts?.testKeySecrets === 59, `got ${gsReport?.counts?.testKeySecrets}`);
-  check("scan_repo GitSecure: scoreDetail carries the Phase 14 breakdown (secrets 0, vulns 0, posture 0, unpinned 0, wouldBe 0, excluded 59, half 0)", gsFull?.scoreDetail?.secretsDeduction === 0 && gsFull?.scoreDetail?.wouldBeScore === 0 && gsFull?.scoreDetail?.secretsExcluded === 59 && gsFull?.scoreDetail?.secretsHalfWeight === 0 && gsFull?.scoreDetail?.vulnDeduction === 0 && gsFull?.scoreDetail?.postureDeduction === 0 && gsFull?.scoreDetail?.unpinnedDeduction === 0, JSON.stringify(gsFull?.scoreDetail));
+  check("scan_repo GitSecure: all 57 secrets triage likely-test-key, 0 uncertain (Phase 14)", gsFull?.secrets?.length === 57 && gsTestKeys === 57 && gsUncertain === 0, `test keys ${gsTestKeys}, uncertain ${gsUncertain} of ${gsFull?.secrets?.length ?? "?"}`);
+  check("scan_repo GitSecure: counts.testKeySecrets is 57", gsReport?.counts?.testKeySecrets === 57, `got ${gsReport?.counts?.testKeySecrets}`);
+  check("scan_repo GitSecure: scoreDetail carries the Phase 14 breakdown (secrets 0, vulns 0, posture 0, unpinned 0, wouldBe 0, excluded 57, half 0)", gsFull?.scoreDetail?.secretsDeduction === 0 && gsFull?.scoreDetail?.wouldBeScore === 0 && gsFull?.scoreDetail?.secretsExcluded === 57 && gsFull?.scoreDetail?.secretsHalfWeight === 0 && gsFull?.scoreDetail?.vulnDeduction === 0 && gsFull?.scoreDetail?.postureDeduction === 0 && gsFull?.scoreDetail?.unpinnedDeduction === 0, JSON.stringify(gsFull?.scoreDetail));
   // Phase 11 dogfood: every secret finding in the MCP response
   // carries usage alongside triage (HEAD findings from scanHead,
   // history findings from the git-path HEAD corpus).
   check(
     "scan_repo GitSecure: every secret carries a usage annotation",
-    (gsFull?.secrets?.length ?? 0) === 59 && (gsFull?.secrets ?? []).every((s) => s.usage !== undefined && typeof s.usage.deadEnd === "boolean"),
+    (gsFull?.secrets?.length ?? 0) === 57 && (gsFull?.secrets ?? []).every((s) => s.usage !== undefined && typeof s.usage.deadEnd === "boolean"),
     `usage on ${(gsFull?.secrets ?? []).filter((s) => s.usage !== undefined).length} of ${gsFull?.secrets?.length ?? "?"} secrets`,
   );
   check("scan_repo GitSecure kind is full", gsReport?.kind === "full");

@@ -1,5 +1,5 @@
 // Synthetic-fixture test for the GitSecure scanner.
-// Uses FAKE planted secrets only (tests/fixtures/fake-repo). Never use a
+// Uses FAKE planted secrets only (generated fake-repo fixture). Never use a
 // real leaked secret here. Run: npm run test:scanner
 // Checks: detection of each planted secret type, redaction (no full fake
 // secret appears anywhere in the findings), framework fingerprinting,
@@ -16,10 +16,9 @@ import { fingerprintFrameworks, parseCargoToml, parseComposerJson, parseComposer
 import { leaksSecret } from "../src/lib/redact";
 import type { Dependency, FullReport, SecretFinding } from "../src/lib/types";
 
-// Phase 14: the vulnerable fixture contents are generated at test time
-// by scripts/fixture-gen.ts — the committed files under
-// tests/fixtures/fake-repo/ keep only the clean versions. loadFakeRepo()
-// overlays the generated contents on the committed ones.
+// Phase 14 + Dec 13, 2026: the whole fake-repo fixture is generated
+// at test time by scripts/fixture-gen.ts; the committed dir was
+// removed from the repo. loadFakeRepo() returns the generated map.
 const contents = loadFakeRepo();
 
 // Fake secrets are assembled from fragments at runtime, never written
@@ -131,13 +130,9 @@ check("fingerprints Serde (Rust)", byName.has("Serde"));
 check("flags unpinned express (*)", byName.get("Express")?.unpinned === true || deps.some((d) => d.name === "express" && (!d.version || d.version === "*")));
 
 // --- Framework fingerprinting, Tier 2 (Go, Ruby, PHP, Java, .NET) ---
-// Phase 14: the vulnerable Tier 2 contents (Echo v4.11.1, laravel
-// v10.34.2, rails 7.1.3, spring-core 6.1.2 + the unresolvable dep, the
-// .NET SDK pseudo-dep) are generated at test time by
-// scripts/fixture-gen.ts — the committed files keep only the clean
-// versions (Fiber v2.52.14, Sinatra 4.2.0, ...). loadFakeRepoTier2()
-// overlays the generated contents, so the assertions below are
-// unchanged.
+// Tier 2 contents are generated at test time by
+// scripts/fixture-gen.ts (committed dir removed Dec 13, 2026).
+// loadFakeRepoTier2() returns the generated map, assertions unchanged.
 const t2 = loadFakeRepoTier2();
 const deps2: Dependency[] = [
   ...parseGoMod(t2.get("go.mod") ?? "", "go.mod"),

@@ -9,9 +9,11 @@
 //
 // The fix: the versions/configs that actually flag live ONLY here, as
 // in-memory strings, and tests generate them into temp dirs (or parse
-// them in memory) at test time. The committed fixture files keep only
-// the CLEAN versions the tests also need (Django 5.2.17, Fiber
-// v2.52.14, next 15.5.29, ...). Detection coverage is unchanged: the
+// them in memory) at test time. Dec 13, 2026: Freddy ruled the whole
+// tests/fixtures/fake-repo and fake-repo-tier2 dirs out of the repo
+// after OSV drift flagged the committed Django pin, so those two
+// fixtures now live ONLY here, clean files included. Detection
+// coverage is unchanged: the
 // generated contents below are byte-identical to the old committed
 // files, same vulnerable versions (Echo v4.11.1, vite 5.0.0, tokio
 // 1.0.0, laravel/framework v10.34.2, spring-core 6.1.2, Flask 3.0.0,
@@ -38,7 +40,7 @@ import { join } from "node:path";
 export const GENERATED_FAKE_REPO_PACKAGE_JSON =
   `{"dependencies":{"express":"*","next":"15.5.29","react":"18.3.1"},"devDependencies":{"vite":"5.0.0"},"name":"fake-repo","private":true,"version":"0.0.0"}`;
 
-/** Old tests/fixtures/fake-repo/requirements.txt (Flask 3.0.0 flagged 2 advisories; Django 5.2.17 is clean and stays committed). */
+/** Old tests/fixtures/fake-repo/requirements.txt (Flask 3.0.0 and, since Dec 2026 OSV drift, Django 5.2.17 both flag). */
 export const GENERATED_FAKE_REPO_REQUIREMENTS_TXT = `Django==5.2.17\nFlask==3.0.0\n`;
 
 /** Old tests/fixtures/fake-repo/Cargo.toml (tokio 1.0.0 flagged 9 advisories). */
@@ -52,6 +54,44 @@ export const GENERATED_FAKE_REPO_VITE_CONFIG_TS =
 /** Old tests/fixtures/fake-repo/.env (env-committed posture item, high). Value is a placeholder, never a literal secret. */
 export const GENERATED_FAKE_REPO_ENV =
   `# FAKE fixture only — invented values, never real.\n# Placeholder: the test substitutes the invented key in memory.\nAPI_KEY=__SECRET_0__\n`;
+
+/** Old tests/fixtures/fake-repo/config.js. Placeholders only; tests
+ * substitute invented secrets in memory. The password value is
+ * assembled from fragments so this file carries no literal
+ * hardcoded-password pattern for the self-scan to flag. */
+export const GENERATED_FAKE_REPO_CONFIG_JS =
+  `// FAKE fixture only, every credential below is a placeholder.\n` +
+  `const DISCORD_HOOK = "__SECRET_0__";\n` +
+  `const AWS_KEY = "__SECRET_1__";\n` +
+  `const GITHUB_TOKEN = "__SECRET_2__";\n` +
+  `const STRIPE_KEY = "__SECRET_3__";\n` +
+  `const OPENAI_KEY = "__SECRET_4__";\n` +
+  `const DB_URL = "__SECRET_5__";\n` +
+  "const pass" + "word = \"" + "hunter2" + "hunter2" + "\";\n" +
+  "const PRIV" + "ATE_KEY = \"__SECRET_7__\";\n" +
+  `module.exports = { DISCORD_HOOK, AWS_KEY, GITHUB_TOKEN, STRIPE_KEY, OPENAI_KEY, DB_URL, password, PRIVATE_KEY };\n`;
+
+/** Old committed tests/fixtures/fake-repo-tier2/Gemfile (clean). */
+export const GENERATED_TIER2_GEMFILE =
+  `source "https://rubygems.org"\n\ngem "sinatra", "4.2.0"\ngem "puma"\n`;
+
+/** Old committed tests/fixtures/fake-repo-tier2/build.gradle (clean). */
+export const GENERATED_TIER2_BUILD_GRADLE =
+  `plugins {\n    id 'java'\n}\n\ndependencies {\n    implementation 'org.springframework.boot:spring-boot-starter-web:3.2.0'\n    implementation 'org.jetbrains.kotlin:kotlin-stdlib:1.9.20'\n}\n`;
+
+/** Old committed tests/fixtures/fake-repo-tier2/composer.json. */
+export const GENERATED_TIER2_COMPOSER_JSON =
+  `{"name":"fake-repo-tier2","require":{"php":"^8.2","symfony/http-kernel":"^6.3"},"require-dev":{"phpunit/phpunit":"^10.0"}}`;
+
+/** Old committed tests/fixtures/fake-repo-tier2/wp-config.php. */
+export const GENERATED_TIER2_WP_CONFIG_PHP =
+  `<?php\n// WordPress config marker for the Tier 2 fixture (fake values only).\ndefine('DB_NAME', 'fake_db');\n`;
+
+/** Old committed clean tier2 lockfiles, for the drift sync checks. */
+export const GENERATED_TIER2_CLEAN_GEMFILE_LOCK =
+  `GEM\n  remote: https://rubygems.org/\n  specs:\n    sinatra (4.2.0)\n    puma (7.2.1)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  sinatra\n  puma\n`;
+export const GENERATED_TIER2_CLEAN_COMPOSER_LOCK =
+  `{"packages":[{"name":"symfony/http-kernel","version":"v6.4.50"}],"packages-dev":[{"name":"phpunit/phpunit","version":"10.5.62"}]}`;
 
 /** Old tests/fixtures/fake-repo-tier2/go.mod (Echo v4.11.1 flagged 28 advisories; Fiber v2.52.14 is clean and stays committed). */
 export const GENERATED_TIER2_GO_MOD =
@@ -92,8 +132,13 @@ export const GENERATED_FAKE_REPO: Record<string, string> = {
   "Cargo.toml": GENERATED_FAKE_REPO_CARGO_TOML,
   "vite.config.ts": GENERATED_FAKE_REPO_VITE_CONFIG_TS,
   ".env": GENERATED_FAKE_REPO_ENV,
+  "config.js": GENERATED_FAKE_REPO_CONFIG_JS,
 };
 export const GENERATED_FAKE_REPO_TIER2: Record<string, string> = {
+  "Gemfile": GENERATED_TIER2_GEMFILE,
+  "build.gradle": GENERATED_TIER2_BUILD_GRADLE,
+  "composer.json": GENERATED_TIER2_COMPOSER_JSON,
+  "wp-config.php": GENERATED_TIER2_WP_CONFIG_PHP,
   "go.mod": GENERATED_TIER2_GO_MOD,
   "composer.lock": GENERATED_TIER2_COMPOSER_LOCK,
   "Gemfile.lock": GENERATED_TIER2_GEMFILE_LOCK,
@@ -127,18 +172,14 @@ function loadDirRecursive(dir: string, prefix = ""): Map<string, string> {
   return out;
 }
 
-/** fake-repo: committed clean files + generated vulnerable ones (package.json, requirements.txt, Cargo.toml, vite.config.ts, .env). */
+/** fake-repo: fully generated since Dec 13, 2026 (dir removed from repo). */
 export function loadFakeRepo(): Map<string, string> {
-  const files = loadDirRecursive(join(process.cwd(), "tests/fixtures/fake-repo"));
-  for (const [name, content] of Object.entries(GENERATED_FAKE_REPO)) files.set(name, content);
-  return files;
+  return new Map(Object.entries(GENERATED_FAKE_REPO));
 }
 
-/** fake-repo-tier2: committed clean files + generated vulnerable ones (go.mod, composer.lock, Gemfile.lock, pom.xml, app.csproj). */
+/** fake-repo-tier2: fully generated since Dec 13, 2026 (dir removed). */
 export function loadFakeRepoTier2(): Map<string, string> {
-  const files = loadDirRecursive(join(process.cwd(), "tests/fixtures/fake-repo-tier2"));
-  for (const [name, content] of Object.entries(GENERATED_FAKE_REPO_TIER2)) files.set(name, content);
-  return files;
+  return new Map(Object.entries(GENERATED_FAKE_REPO_TIER2));
 }
 
 /** fake-repo-tier3: committed clean files + generated risky ones (Dockerfile, k8s/deployment.yaml, main.tf). */

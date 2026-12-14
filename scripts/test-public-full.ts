@@ -12,6 +12,7 @@
 //      vulnerability IDs) AND still never contains a full fake secret
 //      (redaction rule unchanged).
 
+import { loadFakeRepo } from "./fixture-gen";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { scanTextForSecrets } from "../src/lib/secrets";
@@ -135,7 +136,7 @@ const FAKE_SECRETS = [
 ];
 const PRIVATE_KEY_FAKE =
   "-----BEGIN RSA " + "PRIVATE KEY-----\nFAKEFAKEFAKE\n-----END RSA PRIVATE KEY-----";
-const configRaw = readFileSync(join(ROOT, "tests/fixtures/fake-repo/config.js"), "utf8");
+const configRaw = loadFakeRepo().get("config.js") ?? "";
 const config = FAKE_SECRETS.reduce(
   (text, secret, i) => text.split(`__SECRET_${i}__`).join(secret),
   configRaw,
