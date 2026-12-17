@@ -15,7 +15,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@types/three": "^0.187.0",
-    "tsx": "^4.21.0",
+    "tsx": "^4.23.16",
     "typescript": "^7"
   },
   "name": "gitsecure",
