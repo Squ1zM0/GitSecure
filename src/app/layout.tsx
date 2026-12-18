@@ -48,6 +48,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <header className="topbar">
           <a href="/" className="brand"><img src="/logo-mark.svg" alt="" width={26} height={26} className="brand-mark" />GitSecure</a>
           <span className="tagline">is this repo safe?</span>
+          <a href="https://ko-fi.com/voicesbyfred" className="kofi-link" target="_blank" rel="noopener noreferrer">Support on Ko-fi</a>
         </header>
         <main className="container" id="main">{children}</main>
         <script
