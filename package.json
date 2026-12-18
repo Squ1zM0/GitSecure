@@ -1,4 +1,4 @@
-{
+{ 
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
     "diff": "9.0.0",
