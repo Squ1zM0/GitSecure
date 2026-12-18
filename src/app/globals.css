@@ -158,6 +158,8 @@ code.inline, .finding code {
 .brand-mark { width: 26px; height: 26px; vertical-align: -5px; margin-right: 8px; }
 .brand:hover { text-decoration: underline; }
 .tagline { color: #bbb; font-size: 14px; }
+.kofi-link { margin-left: auto; color: #bbb; font-size: 14px; text-decoration: none; }
+.kofi-link:hover { color: #fff; text-decoration: underline; }
 .container { max-width: 880px; margin: 0 auto; padding: var(--space-4) 16px 40px; }
 .footer { max-width: 880px; margin: 0 auto; padding: 0 16px 32px; color: var(--muted); font-size: 13px; }
 .footer a { color: var(--muted); }
