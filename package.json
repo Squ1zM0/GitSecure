@@ -1,6 +1,6 @@
 { 
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.2",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "diff": "9.0.0",
     "isomorphic-git": "1.44.19",
     "next": "16.4.6",
